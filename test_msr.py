@@ -13,6 +13,7 @@ import time
 import unittest
 
 from test_archive import BINARY, LYRICS, ffmpeg
+from test_tui import normalize_termios
 
 
 MOCK_CURL = r"""#!/usr/bin/env python3
@@ -410,7 +411,7 @@ class LiveMSRTest(unittest.TestCase):
             expect("archiver   /   complete", "\r")
             os.write(master, b"q")
             self.assertEqual(app.wait(3), 0)
-            self.assertEqual(termios.tcgetattr(slave), original)
+            self.assertEqual(normalize_termios(termios.tcgetattr(slave)), normalize_termios(original))
             self.verify_album_files()
         finally:
             if app.poll() is None:
@@ -444,7 +445,7 @@ class LiveMSRTest(unittest.TestCase):
                 buf += os.read(master, 32768)
             os.write(master, b"q")
             self.assertEqual(app.wait(3), 0)
-            self.assertEqual(termios.tcgetattr(slave), original)
+            self.assertEqual(normalize_termios(termios.tcgetattr(slave)), normalize_termios(original))
         finally:
             if app.poll() is None:
                 os.killpg(app.pid, signal.SIGKILL)
@@ -472,7 +473,7 @@ class LiveMSRTest(unittest.TestCase):
             curl_pid = int(marker.read_text())
             os.write(master, b"\x03")
             self.assertEqual(app2.wait(3), 130)
-            self.assertEqual(termios.tcgetattr(slave), original)
+            self.assertEqual(normalize_termios(termios.tcgetattr(slave)), normalize_termios(original))
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
                 try:

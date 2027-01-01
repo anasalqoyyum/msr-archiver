@@ -13,6 +13,13 @@ import unittest
 import test_archive as archive
 
 
+def normalize_termios(attrs):
+    # macOS PTY sets kernel-managed PENDIN (0x20000000) when restoring ICANON.
+    attrs = list(attrs)
+    attrs[3] &= ~getattr(termios, "PENDIN", 0)
+    return attrs
+
+
 class PickerTest(unittest.TestCase):
     def setUp(self):
         fixture = archive.ArchiveTest()
@@ -66,7 +73,7 @@ class PickerTest(unittest.TestCase):
         self.expect("b browse", "\r")
         os.write(self.master, b"q")
         self.assertEqual(self.app.wait(3), 0)
-        self.assertEqual(termios.tcgetattr(self.slave), self.original)
+        self.assertEqual(normalize_termios(termios.tcgetattr(self.slave)), normalize_termios(self.original))
         self.assertEqual(len(list(self.data.output.glob("*/*.flac"))), 4)
 
     def test_graphics_and_clipboard(self):
@@ -108,7 +115,7 @@ exec "{shutil.which('ffmpeg')}" "$@"
         pid = int(marker.read_text())
         os.write(self.master, b"\x03")
         self.assertEqual(self.app.wait(3), 130)
-        self.assertEqual(termios.tcgetattr(self.slave), self.original)
+        self.assertEqual(normalize_termios(termios.tcgetattr(self.slave)), normalize_termios(self.original))
         self.assertFalse((self.data.folder / archive.FILES[0]).exists())
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
@@ -120,7 +127,7 @@ exec "{shutil.which('ffmpeg')}" "$@"
         self.expect("夜/明け", "d")
         os.write(self.master, b"\x03")
         self.assertEqual(self.app.wait(3), 130)
-        self.assertEqual(termios.tcgetattr(self.slave), self.original)
+        self.assertEqual(normalize_termios(termios.tcgetattr(self.slave)), normalize_termios(self.original))
 
 
 if __name__ == "__main__":
