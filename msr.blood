@@ -1,0 +1,349 @@
+namespace msr
+
+priv const API: str = "https://monster-siren.hypergryph.com/api"
+
+@derive(std.Json)
+priv struct RemoteAlbum {
+    cid: str,
+    name: str,
+    artistes: Vec<str>,
+    coverUrl: str,
+}
+
+@derive(std.Json)
+priv struct RemoteTrack {
+    cid: str,
+    name: str,
+    artistes: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct AlbumDetail {
+    cid: str,
+    songs: Vec<RemoteTrack>,
+}
+
+@derive(std.Json)
+priv struct RemoteSongDetail {
+    cid: str,
+    name: str = "",
+    albumCid: str = "",
+    sourceUrl: Option<str> = .None,
+    lyricUrl: Option<str> = .None,
+    artists: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct SongIndexEntry {
+    cid: str,
+    name: str,
+    albumCid: str,
+    artists: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct SongIndex {
+    list: Vec<SongIndexEntry>,
+}
+
+@derive(std.Json)
+priv struct Response<T> {
+    code: i64,
+    msg: str = "",
+    data: T,
+}
+
+priv struct DownloadMeta {
+    content_type: str,
+    size: u64,
+}
+
+priv fn retryable_curl(code: i64) -> bool {
+    code == 6 || code == 7 || code == 18 || code == 28 || code == 35 || code == 52 || code == 56 || code == 92
+}
+
+priv fn retryable_http(code: i64) -> bool {
+    code == 408 || code == 429 || (code >= 500 && code <= 599)
+}
+
+priv fn https_url(url: str) -> bool {
+    url.starts_with("https://") && url.len() > 8
+}
+
+priv fn curl_exit(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { .. } | .Unknown => -1,
+    }
+}
+
+priv fn retry_delay_ms(headers: str, attempt: i64) -> i64 {
+    for line in headers.lines() {
+        let lower = std.text.ascii_lower_str(line.trim())
+        if lower.starts_with("retry-after:") {
+            let value = lower[12..lower.len()].trim()
+            let secs = std.num.parse_i64(value) ?? -1
+            if secs >= 0 {
+                return std.num.min(secs, 30) * 1000
+            }
+        }
+    }
+    attempt * 400
+}
+
+priv struct CurlOutput {
+    exit: i64,
+    stdout: Vec<u8>,
+    stderr: str,
+    truncated: bool,
+}
+
+priv fn run_curl(cmd: std.sys.Command, limit: u64) -> CurlOutput
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true
+    })?
+    let out = std.bytes.Bytes.new()
+    loop {
+        let got = child.read_stdout_some(mut out) catch {
+            error => { child.abort(); fail error },
+        }
+        if got == 0 { break }
+        if out.len() > limit {
+            child.abort()
+            return CurlOutput { exit: -1, stdout: [], stderr: "", truncated: true }
+        }
+    }
+    let result = child.close()?
+    CurlOutput {
+        exit: curl_exit(result.status),
+        stdout: std.bytes.Bytes.into_vec(move out),
+        stderr: result.stderr,
+        truncated: false,
+    }
+}
+
+priv fn fetch_bytes(url: str, timeout: i64, max_bytes: u64) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if !https_url(url) { fail Problem { message: "Expected an HTTPS URL" } }
+    let limit = if timeout > 0 { timeout } else { 30 }
+    let last = ""
+    for attempt in 1i64..4i64 {
+        let cmd = std.sys.command("curl")
+        cmd.args = [
+            "-q", "--silent", "--show-error", "--location", "--max-redirs", "5", "--globoff",
+            "--proto", "=https", "--proto-redir", "=https",
+            "--connect-timeout", "10", "--max-time", "$limit",
+            "-w", "\n%{http_code}", "--", url.clone()
+        ]
+        let result = run_curl(cmd, max_bytes)?
+        if result.truncated {
+            fail Problem { message: "MSR response exceeded size limit for $url" }
+        }
+        let exit = result.exit
+        if exit != 0 {
+            let reason = terminal.sanitize_visible(result.stderr)
+            last = "MSR request failed (curl $exit): $reason"
+            if attempt < 3 && retryable_curl(exit) {
+                std.time.sleep(std.time.millis(attempt * 400))
+                continue
+            }
+            fail Problem { message: move last }
+        }
+        let raw = result.stdout
+        let split: u64 = raw.len()
+        let i = raw.len()
+        while i > 0 {
+            i -= 1
+            if raw[i] == 10 { split = i; break }
+        }
+        if split == raw.len() {
+            fail Problem { message: "Unexpected curl status output for $url" }
+        }
+        let status_text = std.text.from_utf8_lossy(raw.view_of()[split + 1..raw.len()]).trim()
+        let http_code = std.num.parse_i64(status_text) ?? 0
+        if http_code < 200 || http_code >= 300 {
+            last = "MSR HTTP $http_code for $url"
+            if attempt < 3 && retryable_http(http_code) {
+                std.time.sleep(std.time.millis(attempt * 400))
+                continue
+            }
+            fail Problem { message: move last }
+        }
+        if split == 0 {
+            fail Problem { message: "Empty MSR response for $url" }
+        }
+        return raw.slice(0, split)
+    }
+    fail Problem { message: move last }
+}
+
+priv fn download_file(url: str, dest: str, label: str, timeout: i64) -> DownloadMeta
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if !https_url(url) { fail Problem { message: "Expected an HTTPS URL for $label" } }
+    let limit = if timeout > 0 { timeout } else { 120 }
+    let hdr = "$dest.hdr"
+    defer { let _ = try std.sys.Fs.remove(hdr) }
+    let last = ""
+    for attempt in 1i64..4i64 {
+        if std.sys.Fs.exists(dest)? { std.sys.Fs.remove(dest)? }
+        if std.sys.Fs.exists(hdr)? { std.sys.Fs.remove(hdr)? }
+        let cmd = std.sys.command("curl")
+        cmd.args = [
+            "-q", "--silent", "--show-error", "--location", "--max-redirs", "5", "--globoff",
+            "--proto", "=https", "--proto-redir", "=https",
+            "--connect-timeout", "10", "--max-time", "$limit",
+            "-D", hdr.clone(), "-o", dest.clone(),
+            "-w", "%{http_code}\t%{content_type}\t%{size_download}",
+            "--", url.clone()
+        ]
+        let result = run_curl(cmd, 65536)?
+        let exit = result.exit
+        if exit != 0 {
+            if std.sys.Fs.exists(dest)? { std.sys.Fs.remove(dest)? }
+            let reason = terminal.sanitize_visible(result.stderr)
+            last = "Download failed for $label (curl $exit): $reason"
+            if attempt < 3 && retryable_curl(exit) {
+                std.time.sleep(std.time.millis(attempt * 400))
+                continue
+            }
+            fail Problem { message: move last }
+        }
+        let meta = std.text.from_utf8_lossy(result.stdout).trim()
+        let parts = meta.split("\t")
+        let http_code = if parts.len() > 0 { std.num.parse_i64(parts[0].trim()) ?? 0 } else { 0 }
+        let content_type = if parts.len() > 1 { parts[1].trim() } else { "" }
+        if http_code < 200 || http_code >= 300 {
+            let headers = std.sys.Fs.read_text(hdr) ?? ""
+            if std.sys.Fs.exists(dest)? { std.sys.Fs.remove(dest)? }
+            last = "HTTP $http_code downloading $label"
+            if attempt < 3 && retryable_http(http_code) {
+                std.time.sleep(std.time.millis(retry_delay_ms(headers, attempt)))
+                continue
+            }
+            fail Problem { message: move last }
+        }
+        if !std.sys.Fs.exists(dest)? {
+            fail Problem { message: "Download produced no file for $label" }
+        }
+        let stat = std.sys.Fs.stat(dest)?
+        if !(stat.kind is .File) || stat.len == 0 {
+            std.sys.Fs.remove(dest)?
+            fail Problem { message: "Empty download for $label" }
+        }
+        return DownloadMeta { content_type: move content_type, size: stat.len }
+    }
+    fail Problem { message: move last }
+}
+
+priv fn metadata<T: std.Json>(endpoint: str, timeout: i64) -> T
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, Problem } {
+    let body = fetch_bytes("$API/$endpoint", timeout, 16777216)?
+    let response = std.json.decode<Response<T>>(std.text.from_utf8(body)?)?
+    if response.code != 0 {
+        fail Problem { message: "MSR error ${response.code} for $endpoint: ${terminal.sanitize_visible(response.msg)}" }
+    }
+    response.data
+}
+
+priv fn valid_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= 100 && !id.contains("/") && !id.contains("\\") && !id.contains("..")
+}
+
+priv fn is_mp3_download(content_type: str, url: str) -> bool fails { Problem } {
+    let ct = std.text.ascii_lower_str(content_type)
+    if ct.starts_with("text/html") || ct.starts_with("application/json") || ct.starts_with("application/xml") {
+        fail Problem { message: "Unexpected audio content type: $content_type" }
+    }
+    if ct.contains("audio/mpeg") || ct.contains("audio/mp3") { return true }
+    let path = url.split("?")[0]
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".mp3") { return true }
+    if ct.contains("audio/wav") || ct.contains("audio/x-wav") || ct.contains("audio/wave")
+        || lower.ends_with(".wav") || ct.is_empty() || ct.contains("application/octet-stream") {
+        return false
+    }
+    fail Problem { message: "Unsupported audio format: $content_type" }
+}
+
+priv fn is_html_text(text: str) -> bool {
+    let head = std.text.ascii_lower_str(text.trim())
+    head.starts_with("<!doctype html") || head.starts_with("<html")
+}
+
+priv fn live_library(previews: bool, timeout: i64, stages: bool = false) -> Library
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, Problem } {
+    if stages { std.sys.Stdio.write_out("@stage Fetching Monster Siren album list...\n")? }
+    let albums = metadata<Vec<RemoteAlbum>>("albums", timeout)?
+    if albums.is_empty() { fail Problem { message: "MSR returned an empty catalog" } }
+    let data: Vec<Release> = []
+    let indexes: Map<str, u64> = Map.new()
+    for album in albums {
+        if !valid_id(album.cid) || indexes.contains(album.cid) || album.name.trim().is_empty()
+            || !https_url(album.coverUrl) {
+            fail Problem { message: "Invalid or duplicate MSR album ${album.cid}" }
+        }
+        let _ = indexes.insert(album.cid.clone(), data.len())
+        data.push(Release { cid: album.cid.clone(), name: album.name.clone(), artistes: album.artistes.clone(),
+            cover: album.coverUrl.clone(), songs: [] })
+    }
+    if previews {
+        if stages { std.sys.Stdio.write_out("@stage Fetching Monster Siren track index...\n")? }
+        let songs = metadata<SongIndex>("songs", timeout)?
+        for song in songs.list {
+            let .Some(index) = indexes.get_cloned(song.albumCid) else { continue }
+            if !valid_id(song.cid) || song.name.trim().is_empty() { continue }
+            data[index].songs.push(Track { cid: song.cid.clone(), name: song.name.clone(),
+                artistes: song.artists.clone(), audio: "" })
+        }
+    }
+    Library { data: move data }
+}
+
+priv fn live_album_songs(cid: str, timeout: i64) -> Vec<Track>
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, Problem } {
+    let detail = metadata<AlbumDetail>("album/$cid/detail", timeout)?
+    if detail.cid != cid || detail.songs.is_empty() {
+        fail Problem { message: "Empty or mismatched track list for $cid" }
+    }
+    let tracks: Vec<Track> = []
+    for song in detail.songs {
+        if !valid_id(song.cid) || song.name.trim().is_empty() {
+            fail Problem { message: "Invalid MSR track in album $cid" }
+        }
+        tracks.push(Track { cid: song.cid.clone(), name: song.name.clone(),
+            artistes: song.artistes.clone(), audio: "", lyrics: "" })
+    }
+    tracks
+}
+
+priv fn live_song_detail(cid: str, timeout: i64) -> RemoteSongDetail
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, Problem } {
+    let detail = metadata<RemoteSongDetail>("song/$cid", timeout)?
+    if detail.cid != cid {
+        fail Problem { message: "Mismatched MSR song detail for $cid" }
+    }
+    detail
+}
+
+test "MSR song detail decodes null and present lyricUrl" {
+    let with_lyric = std.json.decode<Response<RemoteSongDetail>>(
+        "{\"code\":0,\"msg\":\"\",\"data\":{\"cid\":\"880385\",\"name\":\"酸橙色信笺\",\"albumCid\":\"5197\",\"sourceUrl\":\"https://res01.hycdn.cn/a.wav\",\"lyricUrl\":\"https://web.hycdn.cn/a.lrc\",\"artists\":[\"塞壬唱片-MSR\"]}}"
+    )?
+    assert with_lyric.data.sourceUrl is .Some(_)
+    assert with_lyric.data.lyricUrl is .Some(_)
+    let no_lyric = std.json.decode<Response<RemoteSongDetail>>(
+        "{\"code\":0,\"msg\":\"\",\"data\":{\"cid\":\"048752\",\"name\":\"December Will Shine\",\"albumCid\":\"6647\",\"sourceUrl\":\"https://res01.hycdn.cn/b.mp3\",\"lyricUrl\":null,\"artists\":[\"塞壬唱片-MSR\"]}}"
+    )?
+    assert no_lyric.data.lyricUrl is .None
+    assert is_mp3_download("audio/mpeg", "https://res01.hycdn.cn/b.bin")?
+    assert !is_mp3_download("audio/wav", "https://res01.hycdn.cn/a.wav")?
+    let bad: Option<bool> = try is_mp3_download("text/html; charset=utf-8", "https://res01.hycdn.cn/a.wav")
+    assert bad is .None
+    assert retry_delay_ms("HTTP/2 429\r\nRetry-After: 2\r\n", 1) == 2000
+    assert retry_delay_ms("HTTP/2 503\r\n", 2) == 800
+}

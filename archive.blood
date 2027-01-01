@@ -1,0 +1,441 @@
+namespace msr
+
+@derive(std.Json)
+priv struct Track {
+    cid: str,
+    name: str,
+    artistes: Vec<str>,
+    audio: str,
+    lyrics: str = "",
+}
+
+@derive(std.Json)
+priv struct Release {
+    cid: str,
+    name: str,
+    artistes: Vec<str>,
+    cover: str,
+    songs: Vec<Track>,
+}
+
+@derive(std.Json)
+priv struct Library {
+    data: Vec<Release>,
+}
+
+priv struct Problem {
+    message: str,
+}
+
+priv fn select_album(library: Library, query: str) -> u64 fails { Problem } {
+    if query.trim().is_empty() { fail Problem { message: "Specify an album name or CID" } }
+    let best: u8 = 0
+    let selected: u64 = 0
+    let matches: Vec<str> = []
+    for i in 0..library.data.len() {
+        let album = library.data[i]
+        let rank: u8 = if album.cid == query { 3 }
+            else if std.text.eq_fold(album.name, query) { 2 }
+            else if (std.text.find_fold_from(album.name, query, 0) ?? album.name.len()) < album.name.len()
+                || album.cid.contains(query) { 1 }
+            else { 0 }
+        if rank > best {
+            best = rank
+            matches.clear()
+        }
+        if rank > 0 && rank == best {
+            selected = i
+            matches.push("${album.name} [${album.cid}]")
+        }
+    }
+    if matches.is_empty() { fail Problem { message: "No album matches $query" } }
+    if matches.len() > 1 {
+        let choices = std.text.join(matches, ", ")
+        fail Problem { message: "Ambiguous album $query. Choose a CID from $choices" }
+    }
+    selected
+}
+
+priv fn safe_name(name: str) -> str {
+    let result = name.trim()
+    for bad in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] {
+        result = result.replace(bad, "_")
+    }
+    for i in 0..result.len() {
+        if result.byte(i) < 32 || result.byte(i) == 127 { return "_" }
+    }
+    if result.is_empty() || result == "." || result == ".." || result == ".msr" { return "_" }
+    result[0..result.floor_char_boundary(std.num.min(result.len(), 180))].clone()
+}
+
+priv fn key(cid: str) -> str {
+    std.enc.hex_str(std.bytes.of_str(cid))
+}
+
+priv fn track_names(album: Release) -> Vec<str> fails { Problem } {
+    let names: Vec<str> = []
+    let ids: Vec<str> = []
+    for song in album.songs {
+        if song.cid.is_empty() || ids.contains(song.cid) || song.cid.len() > 32 {
+            fail Problem { message: "Invalid or duplicate track CID ${song.cid}" }
+        }
+        ids.push(song.cid.clone())
+        let base = safe_name(song.name)
+        let name = base.clone()
+        let suffix = key(song.cid)
+        for previous in names {
+            if std.text.eq_fold(previous, base) { name = "$base [$suffix]" }
+        }
+        for previous in names {
+            if std.text.eq_fold(previous, name) { fail Problem { message: "Filename collision for $name" } }
+        }
+        names.push(move name)
+    }
+    names
+}
+
+test "CJK filenames preserve punctuation and complete UTF-8 characters" {
+    assert safe_name("酸橙色信笺") == "酸橙色信笺"
+    assert safe_name("夜/明け：한글") == "夜_明け：한글"
+    let title = "a"
+    for _ in 0..70 { title.push("海") }
+    assert safe_name(title).len() == 178
+}
+
+priv fn input_file(root: str, relative: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let path = std.sys.Fs.resolve(std.path.join(root, relative))?
+    if !path.starts_with("$root/") || !(std.sys.Fs.stat(path)?.kind is .File) {
+        fail Problem { message: "Expected a local file inside the catalog directory: $relative" }
+    }
+    path
+}
+
+@derive(std.Json)
+priv struct Asset {
+    id: str,
+    file: str,
+    size: u64,
+    inode: u64,
+    modified: i64,
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    version: u64,
+    cid: str,
+    directory: str,
+    assets: Vec<Asset>,
+    legacy: bool = false,
+    release: Option<Release> = .None,
+}
+
+priv fn present(mut state: Manifest, dest: Destination, id: str, file: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let path = "${dest.dir}/$file"
+    if !std.sys.Fs.exists(path)? { return false }
+    let stat = std.sys.Fs.stat(path)?
+    for asset in state.assets {
+        if asset.id == id && asset.file == file && stat.kind is .File
+            && asset.size == stat.len && asset.inode == stat.inode && asset.modified == stat.modified.ns {
+            return true
+        }
+    }
+    if dest.adopt && stat.kind is .File && stat.len > 0 {
+        state.assets.push(Asset { id: id.clone(), file: file.clone(), size: stat.len,
+            inode: stat.inode, modified: stat.modified.ns })
+        return true
+    }
+    fail Problem { message: "Refusing to replace an unknown or modified file: $path" }
+}
+
+priv struct Destination {
+    record: str,
+    dir: str,
+    work: str,
+    adopt: bool,
+}
+
+priv fn publish(mut state: Manifest, dest: Destination, id: str, file: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, Problem } {
+    let staged = "${dest.work}/$file"
+    let stat = std.sys.Fs.stat(staged)?
+    if stat.len == 0 { fail Problem { message: "Empty asset: $file" } }
+    let asset = Asset { id: id.clone(), file: file.clone(), size: stat.len, inode: stat.inode, modified: stat.modified.ns }
+    let kept: Vec<Asset> = []
+    for old in state.assets {
+        if old.id != id { kept.push(old.clone()) }
+    }
+    kept.push(move asset)
+    state.assets = move kept
+    // Record the inode first. A crash on either side of the no-clobber link is recoverable.
+    std.sys.Fs.write_atomic(dest.record, std.bytes.of_str(std.json.encode(state)).view_of())?
+    let target = "${dest.dir}/$file"
+    if std.sys.Fs.exists(target)? { fail Problem { message: "Refusing to replace an existing path: $target" } }
+    let link_args: Vec<str> = if std.os.target() is .Linux {
+        ["ln", "-T", "--", staged.clone(), target]
+    } else {
+        ["ln", "--", staged.clone(), target]
+    }
+    let _ = std.sys.Process.run(std.sys.argv_command(link_args))?
+    std.sys.Fs.remove(staged)?
+}
+
+priv fn ensure_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o755)? }
+    if !(std.sys.Fs.stat(path)?.kind is .Dir) {
+        fail Problem { message: "Expected a directory, not a link or file: $path" }
+    }
+}
+
+priv struct Job {
+    album: Release,
+    directory: str,
+    legacy: bool,
+}
+
+priv fn hydrate_live_tracks(mut album: Release, state: Manifest, timeout: i64)
+    needs { std.sys.Process, std.sys.Clock }
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let tracks = live_album_songs(album.cid, timeout)?
+    if state.release is .Some(previous) {
+        let prev_audio: Map<str, str> = Map.new()
+        let prev_lyrics: Map<str, str> = Map.new()
+        for old in previous.songs {
+            if !old.audio.is_empty() { let _ = prev_audio.insert(old.cid.clone(), old.audio.clone()) }
+            if !old.lyrics.is_empty() { let _ = prev_lyrics.insert(old.cid.clone(), old.lyrics.clone()) }
+        }
+        for i in 0..tracks.len() {
+            let cid = tracks[i].cid
+            if prev_audio.get_cloned(cid) is .Some(a) { tracks[i].audio = move a }
+            if prev_lyrics.get_cloned(cid) is .Some(l) { tracks[i].lyrics = move l }
+        }
+    }
+    album.songs = move tracks
+}
+
+priv fn save_album(job: Job, source: str, opt: Options, media: std.sync.Semaphore) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { Problem, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
+    let album = job.album.clone()
+    let output = opt.output
+    let directory = job.directory
+    let dir = "$output/$directory"
+    let record = "$output/.msr/albums/${key(album.cid)}.json"
+    let recorded = std.sys.Fs.exists(record)?
+    let state = if recorded {
+        std.json.decode<Manifest>(std.sys.Fs.read_text(record)?)?
+    } else {
+        Manifest { version: 1, cid: album.cid.clone(), directory: directory.clone(), assets: [], legacy: job.legacy }
+    }
+    if state.version != 1 || state.cid != album.cid || state.directory != directory {
+        fail Problem { message: "Manifest does not match ${album.cid}" }
+    }
+    if std.sys.Fs.exists(dir)? && !(std.sys.Fs.stat(dir)?.kind is .Dir) {
+        fail Problem { message: "Expected a directory: $dir" }
+    }
+    if opt.live {
+        hydrate_live_tracks(mut album, state, opt.http_timeout)?
+    }
+    let names = track_names(album)?
+    if opt.events { std.sys.Stdio.write_out("Album  ${album.name}  [${album.cid}]\n")? }
+    if state.legacy {
+        names.clear()
+        for track in album.songs {
+            let name = legacy_name(track.name)
+            if names.contains(name) { fail Problem { message: "Ambiguous legacy filename $name" } }
+            names.push(move name)
+        }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(record)
+    let work = "$output/.msr/stage-$pid-$nonce"
+    let dest = Destination { record: record.clone(), dir: dir.clone(), work: work.clone(), adopt: !recorded && job.legacy }
+    if opt.live && dest.adopt {
+        for i in 0..album.songs.len() {
+            if album.songs[i].audio.is_empty() {
+                if std.sys.Fs.exists("$dir/${names[i]}.flac")? {
+                    album.songs[i].audio = "${album.songs[i].cid}.wav"
+                } else if std.sys.Fs.exists("$dir/${names[i]}.mp3")? {
+                    album.songs[i].audio = "${album.songs[i].cid}.mp3"
+                }
+            }
+            if album.songs[i].lyrics.is_empty() && std.sys.Fs.exists("$dir/${names[i]}.lrc")? {
+                album.songs[i].lyrics = "${album.songs[i].cid}.lrc"
+            }
+        }
+    }
+    let cover = "$dir/cover.png"
+    let has_cover = present(mut state, dest, "cover", "cover.png")?
+    let changed = if state.release is .Some(previous) {
+        std.json.encode(previous) != std.json.encode(album)
+    } else { true }
+    let inspect = dest.adopt || opt.verify || (recorded && changed)
+    if inspect && has_cover {
+        media.acquire(1)
+        defer media.release(1)
+        decode_media(cover, "png_pipe")?
+    }
+    let missing = !has_cover
+    let audio_ready: Vec<bool> = []
+    let lyrics_ready: Vec<bool> = []
+    for i in 0..album.songs.len() {
+        let song = album.songs[i]
+        let lrc = "${names[i]}.lrc"
+        if song.audio.is_empty() {
+            if !opt.verify {
+                let _ = present(mut state, dest, "audio:${song.cid}", "${names[i]}.flac")?
+                let _ = present(mut state, dest, "audio:${song.cid}", "${names[i]}.mp3")?
+            }
+            let text_ready = if !song.lyrics.is_empty() {
+                present(mut state, dest, "lyrics:${song.cid}", lrc)?
+            } else {
+                if !opt.verify { let _ = present(mut state, dest, "lyrics:${song.cid}", lrc)? }
+                false
+            }
+            audio_ready.push(false)
+            lyrics_ready.push(text_ready)
+            missing = true
+            if opt.verify { std.sys.Stdio.eprintln("Missing $dir/${names[i]}") }
+            continue
+        }
+        let file = "${names[i]}.${extension(song.audio)?}"
+        let ready = present(mut state, dest, "audio:${song.cid}", file)?
+        let text_ready = song.lyrics.is_empty() || present(mut state, dest, "lyrics:${song.cid}", lrc)?
+        audio_ready.push(ready)
+        lyrics_ready.push(text_ready)
+        if inspect && ready {
+            let text = if text_ready && !song.lyrics.is_empty() { std.sys.Fs.read_text("$dir/$lrc")? } else { "" }
+            media.acquire(1)
+            defer media.release(1)
+            verify_track(album, i, "$dir/$file", text)?
+        }
+        if !ready || !text_ready {
+            missing = true
+            if opt.verify {
+                if !ready { std.sys.Stdio.eprintln("Missing $dir/$file") }
+                if !text_ready { std.sys.Stdio.eprintln("Missing $dir/$lrc") }
+            }
+        }
+    }
+    if dest.adopt && !audio_ready.contains(true) && !state.assets.is_empty() {
+        fail Problem { message: "No matching audio to confirm legacy folder $dir" }
+    }
+    if opt.verify {
+        if !has_cover { std.sys.Stdio.eprintln("Missing $cover") }
+        if missing { return 1 }
+        std.sys.Stdio.write_out("Verified $dir\n")?
+        return 0
+    }
+    if opt.incomplete && !missing && recorded && !changed { return 0 }
+    if dest.adopt { std.sys.Stdio.write_out("Adopt $dir (${state.assets.len()} verified files)\n")? }
+    if !opt.dry {
+        ensure_directory(dir)?
+        if changed {
+            state.release = .Some(album.clone())
+            std.sys.Fs.write(record, std.bytes.of_str(std.json.encode(state)))?
+        }
+        if missing { std.sys.Fs.create_dir_mode(work, 0o700)? }
+    }
+    defer { if missing && !opt.dry { let _ = try std.sys.Fs.remove_tree(work) } }
+    if !has_cover {
+        if opt.dry { std.sys.Stdio.write_out("Would save $cover\n")? }
+        else {
+            let cover_src = if opt.live {
+                let raw_cover = "$work/cover.download"
+                let _ = download_file(album.cover, raw_cover, "cover for ${album.name}", opt.http_timeout)?
+                raw_cover
+            } else {
+                input_file(source, album.cover)?
+            }
+            media.acquire(1)
+            defer media.release(1)
+            convert_cover(cover_src, "$work/cover.png")?
+            if opt.live { std.sys.Fs.remove(cover_src)? }
+            publish(mut state, dest, "cover", "cover.png")?
+        }
+    }
+    for i in 0..album.songs.len() {
+        let title = names[i]
+        let lrc = "$title.lrc"
+        if audio_ready[i] && lyrics_ready[i] {
+            let file = "$title.${extension(album.songs[i].audio)?}"
+            std.sys.Stdio.write_out("Kept $file\n")?
+            continue
+        }
+        if opt.dry {
+            if !audio_ready[i] {
+                if !album.songs[i].audio.is_empty() {
+                    let ext = extension(album.songs[i].audio)?
+                    std.sys.Stdio.write_out("Would save $dir/$title.$ext\n")?
+                } else {
+                    std.sys.Stdio.write_out("Would save $dir/$title\n")?
+                }
+            }
+            if !lyrics_ready[i] && !album.songs[i].lyrics.is_empty() {
+                std.sys.Stdio.write_out("Would save $dir/$lrc\n")?
+            }
+            continue
+        }
+        if opt.live {
+            let cid = album.songs[i].cid.clone()
+            let detail = live_song_detail(cid, opt.http_timeout)?
+            if detail.lyricUrl is .Some(lrc_url) {
+                if !lrc_url.trim().is_empty() && !lyrics_ready[i] {
+                    let _ = download_file(lrc_url, "$work/$lrc", lrc, opt.http_timeout)?
+                    let lrc_text = std.sys.Fs.read_text("$work/$lrc")?
+                    if is_html_text(lrc_text) {
+                        fail Problem { message: "Unexpected HTML lyrics response for ${album.songs[i].name}" }
+                    }
+                    album.songs[i].lyrics = "$cid.lrc"
+                    state.release = .Some(album.clone())
+                    publish(mut state, dest, "lyrics:$cid", lrc)?
+                }
+            }
+            if !audio_ready[i] {
+                let .Some(audio_url) = detail.sourceUrl else {
+                    fail Problem { message: "Missing audio URL for ${album.songs[i].name}" }
+                }
+                std.sys.Stdio.write_out("Downloading $title...\n")?
+                let raw_audio = "$work/raw-$cid"
+                let meta = download_file(audio_url, raw_audio, title, opt.http_timeout)?
+                let is_mp3 = is_mp3_download(meta.content_type, audio_url)?
+                let ext = if is_mp3 { "mp3" } else { "flac" }
+                let file = "$title.$ext"
+                album.songs[i].audio = if is_mp3 { "$cid.mp3" } else { "$cid.wav" }
+                std.sys.Stdio.write_out("Saving $file\n")?
+                let text = if !album.songs[i].lyrics.is_empty() { std.sys.Fs.read_text("$dir/$lrc")? } else { "" }
+                let files = TrackFiles { source: raw_audio.clone(), cover: cover.clone(), lyrics: text, staged: "$work/$file" }
+                media.acquire(1)
+                defer media.release(1)
+                encode_track(album, i, files)?
+                std.sys.Fs.remove(raw_audio)?
+                state.release = .Some(album.clone())
+                publish(mut state, dest, "audio:$cid", file)?
+                if opt.events { std.sys.Stdio.write_out("Saved $file\n")? }
+            } else if opt.events {
+                std.sys.Stdio.write_out("Saved $lrc\n")?
+            }
+            continue
+        }
+        let song = album.songs[i]
+        let file = "$title.${extension(song.audio)?}"
+        std.sys.Stdio.write_out("Saving $file\n")?
+        if !lyrics_ready[i] {
+            let _ = std.sys.Fs.copy_file(input_file(source, song.lyrics)?, "$work/$lrc")?
+            let _ = std.sys.Fs.read_text("$work/$lrc")?
+            publish(mut state, dest, "lyrics:${song.cid}", lrc)?
+        }
+        if !audio_ready[i] {
+            let text = if !song.lyrics.is_empty() { std.sys.Fs.read_text("$dir/$lrc")? } else { "" }
+            let audio = input_file(source, song.audio)?
+            let files = TrackFiles { source: audio, cover: cover.clone(), lyrics: text, staged: "$work/$file" }
+            media.acquire(1)
+            defer media.release(1)
+            encode_track(album, i, files)?
+            publish(mut state, dest, "audio:${song.cid}", file)?
+        }
+        if opt.events { std.sys.Stdio.write_out("Saved $file\n")? }
+    }
+    if opt.events && !opt.dry { std.sys.Stdio.write_out("@done ${key(album.cid)}\n")? }
+    if !opt.dry { std.sys.Stdio.write_out("Complete: $dir\n")? }
+    0
+}

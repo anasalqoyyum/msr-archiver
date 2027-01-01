@@ -1,0 +1,154 @@
+namespace msr
+
+priv fn jobs(library: Library, opt: Options, history: Legacy) -> Vec<Job>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, Problem } {
+    let selected: Vec<u64> = []
+    for query in opt.albums {
+        let index = select_album(library, query)?
+        if !selected.contains(index) { selected.push(index) }
+    }
+    let result: Vec<Job> = []
+    let assigned: Set<str> = Set.new()
+    let counts: Map<str, u64> = Map.new()
+    for album in library.data {
+        let name = std.text.lower(safe_name(album.name))
+        let count = counts.get(name) ?? 0
+        let _ = counts.insert(move name, count + 1)
+    }
+    for i in 0..library.data.len() {
+        if !selected.is_empty() && !selected.contains(i) { continue }
+        let album = library.data[i]
+        let old = legacy_name(album.name)
+        let base = safe_name(album.name)
+        let record = "${opt.output}/.msr/albums/${key(album.cid)}.json"
+        let recorded = std.sys.Fs.exists(record)?
+        let legacy = !recorded && history.completed.contains(album.name) && std.sys.Fs.exists("${opt.output}/$old")?
+        if (opt.incomplete || (opt.verify && selected.is_empty())) && !legacy && !recorded { continue }
+        let directory = base.clone()
+        let duplicate = (counts.get(std.text.lower(base)) ?? 0) > 1
+        let suffix = key(album.cid)
+        let prefix = base[0..base.floor_char_boundary(std.num.min(250 - suffix.len(), base.len()))]
+        let distinct = "$prefix [$suffix]"
+        if recorded {
+            let saved = std.json.decode<Manifest>(std.sys.Fs.read_text(record)?)?
+            if saved.directory != base && saved.directory != distinct && !(saved.legacy && saved.directory == old) {
+                fail Problem { message: "Unexpected directory for ${album.cid}" }
+            }
+            directory = saved.directory.clone()
+        } else if legacy {
+            for other in library.data {
+                if other.cid != album.cid && std.text.eq_fold(old, legacy_name(other.name)) {
+                    fail Problem { message: "Ambiguous legacy folder $old" }
+                }
+            }
+            for other in history.albums {
+                if other.name == album.name && other.cid != album.cid {
+                    fail Problem { message: "Legacy cache disagrees with CID ${album.cid} for $old" }
+                }
+            }
+            directory = old.clone()
+        } else if duplicate { directory = distinct.clone() }
+        let folded = std.text.lower(directory)
+        if assigned.contains(folded) { fail Problem { message: "Conflicting album directory $directory" } }
+        let _ = assigned.insert(move folded)
+        result.push(Job { album: album.clone(), directory: move directory, legacy })
+    }
+    result
+}
+
+priv fn process_job(job: Job, source: str, opt: Options, media: std.sync.Semaphore) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let error = try {
+        return save_album(job, source, opt, media)?
+    } catch {
+        Problem { message } => message,
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+        std.sys.Nonzero { output } => "Media operation failed: ${output.stderr}",
+        std.json.Bad { at, .. } => "Invalid manifest or media metadata at byte $at",
+        std.Malformed { at } => "Invalid UTF-8 at byte $at",
+    }
+    std.sys.Stdio.eprintln("${job.album.name} [${job.album.cid}]: $error")
+    1
+}
+
+priv fn batch_with(opt: Options, preloaded: Option<Snapshot>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let snapshot = match preloaded {
+        .Some(s) => s,
+        .None => load_catalog(opt, false)?,
+    }
+    let source = if opt.live { "" } else { std.path.parent(snapshot.path) ?? "." }
+    let history = legacy_history(opt)?
+    let work = jobs(snapshot.library, opt, history)?
+    if !opt.verify && !opt.dry {
+        let cache = "${opt.output}/.msr/catalog.json"
+        let encoded = std.json.encode(snapshot)
+        if (std.sys.Fs.read_text(cache) ?? "") != encoded {
+            std.sys.Fs.write(cache, std.bytes.of_str(encoded))?
+        }
+    }
+    if work.is_empty() {
+        if opt.verify { fail Problem { message: "No recorded albums to verify" } }
+        std.sys.Stdio.write_out("No started albums to process\n")?
+        return 0
+    }
+    let media = std.sync.Semaphore.new(2)
+    let workers = std.sync.Semaphore.new(opt.workers)
+    let codes = std.tasks.par_map_dynamic(work, 1) { job =>
+        workers.acquire(1)
+        defer workers.release(1)
+        process_job(job, source, opt, media)
+    }
+    if codes.contains(1) { 1 } else { 0 }
+}
+
+priv fn run(mut opt: Options) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if opt.workers == 0 { opt.workers = std.num.max(2, std.tasks.Tasks.width()) }
+    opt.output = std.sys.Fs.resolve(opt.output)?
+    if !opt.catalog.is_empty() { opt.catalog = std.sys.Fs.resolve(opt.catalog)? }
+    let root = "${opt.output}/.msr"
+    if opt.verify || opt.dry { return batch_with(opt, .None)? }
+    let preloaded: Option<Snapshot> = .None
+    if !std.sys.Fs.exists(root)? {
+        let snapshot = load_catalog(opt, false)?
+        let _ = jobs(snapshot.library, opt, legacy_history(opt)?)?
+        preloaded = .Some(move snapshot)
+    }
+    std.sys.Fs.make_dir_all(opt.output)?
+    ensure_directory(root)?
+    std.sys.Fs.with_lock("$root/writer.lock", .ExclusiveNonBlocking) {
+        ensure_directory("$root/albums")?
+        batch_with(opt, preloaded)?
+    }?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if args.contains("--help") {
+        usage()
+        return 0
+    }
+    let opt = options(args, tty) catch { Problem { message } => {
+        std.sys.Stdio.eprintln(message)
+        usage()
+        return 2
+    } }
+    let error = try {
+        if opt.load_catalog { return dump_catalog(mut opt)? }
+        if opt.interactive {
+            if !tty { fail Problem { message: "The picker needs a terminal" } }
+            return provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { interactive(mut opt)? }
+        }
+        return provide { std.tasks.PoolTasks } { run(mut opt)? }
+    } catch {
+        Problem { message } => message,
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+        std.json.Bad { at, .. } => "Invalid catalog or manifest at byte $at",
+        std.Malformed { at } => "Invalid UTF-8 at byte $at",
+    }
+    std.sys.Stdio.eprintln(error)
+    1
+}

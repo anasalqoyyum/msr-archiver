@@ -1,0 +1,87 @@
+namespace msr.trial
+
+@derive(std.Json)
+priv struct Album {
+    cid: str,
+    name: str,
+    artistes: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Catalog {
+    data: Vec<Album>,
+}
+
+test "catalog keeps opaque IDs, Unicode and artist order" {
+    let json = """
+        {"data":[{"cid":"001","name":"試験","artistes":["B","A"]}]}
+        """
+    let catalog = std.json.decode<Catalog>(json)?
+    assert catalog.data[0].cid == "001"
+    assert catalog.data[0].name == "試験"
+    assert catalog.data[0].artistes[0] == "B"
+}
+
+priv fn request(url: str, output: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q", "-fsS", "--noproxy", "*", "--max-time", "30"]
+    if !output.is_empty() {
+        cmd.args.push("-o")
+        cmd.args.push(output.clone())
+    }
+    cmd.args.push(url.clone())
+    cmd
+}
+
+priv fn wait_for_cancel() -> u8 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let input: Vec<u8> = Vec.filled(256, 0)
+    let result: u8 = loop {
+        let size = host.size()
+        let frame = std.bytes.of_str("MSR ${size.ws_col}x${size.ws_row}  Ctrl+C to cancel\r\n")
+        if !host.is_tty() || !host.write(frame) { break 1 }
+        let n = host.read(0, mut input.items.slice_mut(0, 256))
+        if n < 0 { break 1 }
+        if !host.last_read_was_report() && n > 0 && input.slice(0, n.to_u64()).contains(3) {
+            break 130
+        }
+    }
+    let status = host.close()
+    if status == 0 { result } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.write_err_bytes("Usage: msr FIXTURE_PORT\n")?
+        return 2
+    }
+    let port = std.num.parse_u16(args[0])?
+    let base = "http://127.0.0.1:$port"
+    let response = std.sys.Process.run(request("$base/catalog", ""))?
+    let catalog = std.json.decode<Catalog>(response.stdout)?
+    if catalog.data.is_empty() { return 1 }
+    std.sys.Stdio.write_out("${catalog.data[0].cid} ${catalog.data[0].name}\n")?
+
+    let dir = "trial-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    let wav = "$dir/sample.wav"
+    let staged = "$dir/sample.part.flac"
+    let _ = std.sys.Process.run(request("$base/sample.wav", wav))?
+    let convert = std.sys.argv_command([
+        "ffmpeg", "-nostdin", "-v", "error", "-i", wav.clone(), "-c:a", "flac", staged.clone()
+    ])
+    let _ = std.sys.Process.run(convert)?
+    std.sys.Fs.rename(staged, "$dir/sample.flac")?
+    std.sys.Fs.remove(wav)?
+
+    let partial = "$dir/slow.part"
+    let slow = request("$base/slow", partial)
+    let child = std.sys.spawn_io(slow, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+    let result = provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { wait_for_cancel() }
+    child.abort()
+    if std.sys.Fs.exists(partial)? { std.sys.Fs.remove(partial)? }
+    result
+}

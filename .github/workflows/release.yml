@@ -4,72 +4,105 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux_x86_64
+            blood_archive: blood-0.0.30-linux-x86_64.tar.gz
+            blood_sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+          - os: ubuntu-24.04-arm
+            target: linux_arm64
+            blood_archive: blood-0.0.30-linux-arm64.tar.gz
+            blood_sha256: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
+          - os: macos-15
+            target: darwin_arm64
+            blood_archive: blood-0.0.30-macos-arm64.tar.gz
+            blood_sha256: 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
+
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang curl ffmpeg python3
 
-      - name: Build release artifacts
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: Install Blood 0.0.30
+        shell: bash
         env:
-          VERSION: ${{ github.ref_name }}
+          BLOOD_ARCHIVE: ${{ matrix.blood_archive }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.30/${BLOOD_ARCHIVE}" -o "$RUNNER_TEMP/${BLOOD_ARCHIVE}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${BLOOD_SHA256}  $RUNNER_TEMP/${BLOOD_ARCHIVE}" | sha256sum -c -
+          else
+            echo "${BLOOD_SHA256}  $RUNNER_TEMP/${BLOOD_ARCHIVE}" | shasum -a 256 -c -
+          fi
+          tar -xzf "$RUNNER_TEMP/${BLOOD_ARCHIVE}" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN="$(find "$RUNNER_TEMP/blood" -name blood -type f | head -n 1)"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
-          mkdir -p dist
+      - name: Build and verify release binary
+        env:
+          BLOOD_CPU: generic
+          VERSION: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen lint
+          blood --frozen test
+          blood --frozen build --release -o msr-archiver
+          python3 -m unittest -v test_archive test_tui test_msr
 
-          targets=(
-            "linux amd64"
-            "linux arm64"
-            "darwin amd64"
-            "darwin arm64"
-            "windows amd64"
-          )
+          mkdir -p dist/stage
+          cp msr-archiver README.md LICENSE dist/stage/
+          tar -C dist/stage -czf "dist/msr-archiver_${VERSION}_${TARGET}.tar.gz" msr-archiver README.md LICENSE
 
-          for target in "${targets[@]}"; do
-            GOOS="${target%% *}"
-            GOARCH="${target##* }"
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
 
-            EXT=""
-            ARCHIVE_EXT="tar.gz"
-            if [ "$GOOS" = "windows" ]; then
-              EXT=".exe"
-              ARCHIVE_EXT="zip"
-            fi
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
 
-            BIN_NAME="msr-archiver${EXT}"
-            ASSET_BASE="msr-archiver_${VERSION}_${GOOS}_${GOARCH}"
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
-            echo "Building ${ASSET_BASE}"
-            GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "dist/${BIN_NAME}" ./cmd
-
-            if [ "$ARCHIVE_EXT" = "zip" ]; then
-              (
-                cd dist
-                zip -q "${ASSET_BASE}.zip" "${BIN_NAME}"
-              )
-            else
-              tar -C dist -czf "dist/${ASSET_BASE}.tar.gz" "${BIN_NAME}"
-            fi
-
-            rm -f "dist/${BIN_NAME}"
-          done
-
-          (
-            cd dist
-            shasum -a 256 * > checksums.txt
-          )
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz > checksums.txt
+          cat checksums.txt
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2

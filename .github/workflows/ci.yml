@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - "refactor/**"
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            blood_archive: blood-0.0.30-linux-x86_64.tar.gz
+            blood_sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+            run_trial: true
+          - os: ubuntu-24.04-arm
+            blood_archive: blood-0.0.30-linux-arm64.tar.gz
+            blood_sha256: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
+            run_trial: true
+          - os: macos-15
+            blood_archive: blood-0.0.30-macos-arm64.tar.gz
+            blood_sha256: 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
+            run_trial: false
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang curl ffmpeg python3
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: Install Blood 0.0.30
+        shell: bash
+        env:
+          BLOOD_ARCHIVE: ${{ matrix.blood_archive }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.30/${BLOOD_ARCHIVE}" -o "$RUNNER_TEMP/${BLOOD_ARCHIVE}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${BLOOD_SHA256}  $RUNNER_TEMP/${BLOOD_ARCHIVE}" | sha256sum -c -
+          else
+            echo "${BLOOD_SHA256}  $RUNNER_TEMP/${BLOOD_ARCHIVE}" | shasum -a 256 -c -
+          fi
+          tar -xzf "$RUNNER_TEMP/${BLOOD_ARCHIVE}" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN="$(find "$RUNNER_TEMP/blood" -name blood -type f | head -n 1)"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages and check
+        run: |
+          blood --version
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen lint
+          blood --frozen test
+
+      - name: Build and run acceptance tests
+        run: |
+          blood --frozen build --release -o msr-archiver
+          python3 -m unittest -v test_archive test_tui test_msr
+
+      - name: Run Linux process-control trial
+        if: matrix.run_trial
+        run: |
+          blood --frozen build msr.trial.main --release -o msr_trial
+          python3 trial.py

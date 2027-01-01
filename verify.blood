@@ -1,0 +1,65 @@
+namespace msr
+
+@derive(Copy, std.Json)
+priv struct Disposition {
+    attached_pic: u64,
+}
+
+@derive(std.Json)
+priv struct StreamInfo {
+    codec_name: str,
+    disposition: Disposition,
+}
+
+@derive(std.Json)
+priv struct FormatInfo {
+    tags: Map<str, str>,
+}
+
+@derive(std.Json)
+priv struct Probe {
+    streams: Vec<StreamInfo>,
+    format: FormatInfo,
+}
+
+priv fn decode_media(path: str, formats: str) needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.argv_command([
+        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
+        "-format_whitelist", formats.clone(), "-i", path.clone(), "-map", "0", "-f", "null", "-"
+    ]))?
+}
+
+priv fn artists_match(tag: str, names: Vec<str>) -> bool {
+    tag == std.text.join(names, ", ") || tag == std.text.join(names, "")
+}
+
+priv fn verify_track(album: Release, index: u64, path: str, lyrics: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, Problem } {
+    let song = album.songs[index]
+    let codec = extension(song.audio)?
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", codec.clone(),
+        "-show_entries", "stream=codec_name:stream_disposition=attached_pic:format_tags",
+        "-of", "json", path.clone()]
+    let info = std.json.decode<Probe>(std.sys.Process.run(cmd)?.stdout)?
+    let audio = false
+    let picture = false
+    for stream in info.streams {
+        if stream.codec_name == codec { audio = true }
+        if stream.disposition.attached_pic == 1 { picture = true }
+    }
+    let tags: Map<str, str> = Map.new()
+    for (name, value) in info.format.tags.entries() {
+        let _ = tags.insert(std.text.ascii_lower_str(name), value.clone())
+    }
+    if !audio || !picture || (tags.get("album") ?? "") != album.name
+        || (tags.get("title") ?? "") != song.name || (tags.get("track") ?? "") != "${index + 1}"
+        || !artists_match(tags.get("album_artist") ?? "", album.artistes)
+        || !artists_match(tags.get("artist") ?? "", song.artistes)
+        || (!song.lyrics.is_empty() && ((tags.get("lyrics") ?? "").is_empty()
+            || (!lyrics.is_empty() && (tags.get("lyrics") ?? "") != lyrics))) {
+        fail Problem { message: "Audio, tags, artwork or lyrics do not match $path" }
+    }
+    decode_media(path, codec)?
+}

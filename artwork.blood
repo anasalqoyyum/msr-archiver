@@ -1,0 +1,60 @@
+namespace msr
+
+priv fn graphics_supported() -> bool needs { std.sys.Env } {
+    let term = std.sys.Env.var("TERM").unwrap_or("")
+    let program = std.sys.Env.var("TERM_PROGRAM").unwrap_or("")
+    term.contains("kitty") || term.contains("ghostty") || program == "ghostty"
+        || std.sys.Env.var("KITTY_WINDOW_ID") is .Some
+}
+
+priv fn scale_preview(source: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.timeout_ns = 2000000000
+    cmd.args = ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist",
+        "png_pipe,jpeg_pipe,webp_pipe", "-i", source.clone(), "-frames:v", "1", "-vf", "scale=192:192",
+        "-threads", "1", "-c:v", "png", "-f", "image2pipe", "-"]
+    let result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 262144)
+    let .Some(image) = result else { return "" }
+    if !(image.status is .Code { code: 0 }) || image.truncated { return "" }
+    std.enc.base64_str(image.stdout, .Standard)
+}
+
+priv fn preview(opt: Options, album: Release) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !opt.live {
+        let root = std.path.parent(opt.catalog) ?? "."
+        let source = input_file(root, album.cover) ?? ""
+        if source.is_empty() { return "" }
+        return scale_preview(source)
+    }
+    let local_cover = "${opt.output}/${safe_name(album.name)}/cover.png"
+    if std.sys.Fs.exists(local_cover) ?? false {
+        return scale_preview(local_cover)
+    }
+    let tmp_dir = std.sys.Env.var("TMPDIR").unwrap_or("/tmp")
+    let (pid, nonce) = std.sys.Fs.temp_seed("$tmp_dir/msr-preview")
+    let tmp = "$tmp_dir/msr-preview-$pid-$nonce"
+    defer { let _ = try std.sys.Fs.remove(tmp) }
+    let fetched: Option<Vec<u8>> = try fetch_bytes(album.cover, 5, 4194304)
+    let .Some(bytes) = fetched else { return "" }
+    let written: Option<()> = try std.sys.Fs.write(tmp, bytes)
+    if written is .None { return "" }
+    scale_preview(tmp)
+}
+
+priv fn artwork(data: str, mux: terminal.Mux, cols: u64, rows: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    terminal.write_passthrough(mut out, "\x1b_Ga=d,d=I,i=77531,q=2\x1b\\", mux)
+    if !data.is_empty() {
+        out.push_str("\x1b[${rows - 9};${cols - 18}H")
+        let pos: u64 = 0
+        while pos < data.len() {
+            let end = std.num.min(pos + 4096, data.len())
+            let more = if end == data.len() { "0" } else { "1" }
+            let first = if pos == 0 { "a=T,f=100,i=77531,c=16,r=8,C=1,q=2," } else { "" }
+            let chunk = "\x1b_G${first}m=$more;${data[pos..end]}\x1b\\"
+            terminal.write_passthrough(mut out, chunk, mux)
+            pos = end
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
