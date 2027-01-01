@@ -1,0 +1,155 @@
+namespace msr
+
+@derive(Copy)
+priv enum Page { Browse, Details, Review, Running, Done }
+
+priv struct Picker {
+    live: bool = false,
+    page: Page = .Browse,
+    cursor: u64 = 0,
+    tab: u64 = 0,
+    query: str = "",
+    searching: bool = false,
+    selected: Vec<bool>,
+    status: Vec<str> = [],
+    visible: Vec<u64> = [],
+    log: Vec<str> = [],
+    scroll: u64 = 0,
+    failed: bool = false,
+    notice: str = "",
+    age: str = "",
+    summary: str = "",
+    done: u64 = 0,
+    total: u64 = 0,
+    tick: u64 = 0,
+}
+
+priv fn refresh_status(mut p: Picker, library: Library, output: str) needs { std.sys.Fs } {
+    p.status.clear()
+    let old: Option<Snapshot> = try read_snapshot("$output/.msr/catalog.json", p.live)
+    let known: Set<str> = Set.new()
+    if old is .Some(cache) {
+        for entry in cache.library.data {
+            if !cache.discovered.contains(entry.cid) { let _ = known.insert(entry.cid.clone()) }
+        }
+    }
+    for album in library.data {
+        let path = "$output/.msr/albums/${key(album.cid)}.json"
+        if !(std.sys.Fs.exists(path) ?? false) {
+            p.status.push(if known.contains(album.cid) { "Ready" } else { "New" })
+            continue
+        }
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let record: Option<Manifest> = try std.json.decode<Manifest>(text)
+        let .Some(state) = record else { p.status.push("Incomplete"); continue }
+        let valid: Set<str> = Set.new()
+        for item in state.assets {
+            let info: Option<std.sys.Stat> = try std.sys.Fs.stat("$output/${state.directory}/${item.file}")
+            if info is .Some(file) {
+                if file.kind is .File && item.inode == file.inode && item.size == file.len && item.modified == file.modified.ns {
+                    let _ = valid.insert(item.id.clone())
+                }
+            }
+        }
+        let complete = valid.contains("cover")
+        for song in album.songs {
+            if !valid.contains("audio:${song.cid}") || (!song.lyrics.is_empty() && !valid.contains("lyrics:${song.cid}")) {
+                complete = false
+            }
+        }
+        if state.release is .Some(rel) {
+            if rel.songs.is_empty() { complete = false }
+            for song in rel.songs {
+                if !valid.contains("audio:${song.cid}") || (!song.lyrics.is_empty() && !valid.contains("lyrics:${song.cid}")) {
+                    complete = false
+                }
+            }
+        } else if album.songs.is_empty() {
+            complete = false
+        }
+        p.status.push(if complete { "Complete" } else { "Incomplete" })
+    }
+}
+
+priv fn filter_albums(mut p: Picker, library: Library) {
+    p.visible.clear()
+    let query = std.text.lower(p.query)
+    for i in 0..library.data.len() {
+        let status = p.status[i]
+        if p.tab == 1 && status != "New" { continue }
+        if p.tab == 2 && status != "Incomplete" { continue }
+        if p.tab == 3 && status != "Complete" { continue }
+        let album = library.data[i]
+        let artists = std.text.join(album.artistes, " ")
+        if query.is_empty() || std.text.lower("${album.name} ${album.cid} $artists").contains(query) {
+            p.visible.push(i)
+        }
+    }
+    if p.cursor >= p.visible.len() { p.cursor = 0 }
+}
+
+priv fn count_selected(p: Picker) -> u64 {
+    let n: u64 = 0
+    for chosen in p.selected { if chosen { n += 1 } }
+    n
+}
+
+@derive(Copy)
+priv enum Action { Draw, Plan, Start, Quit, Cancel, Copy }
+
+priv fn press(mut p: Picker, key: u32, ctrl: bool, page_size: u64) -> Action {
+    if ctrl && key == 'c' { return .Cancel }
+    let back = key == terminal.KEY_ESCAPE
+    let enter = key == terminal.KEY_ENTER
+    if p.searching {
+        if back { p.query = "" }
+        if back || enter { p.searching = false }
+        else if key == terminal.KEY_BACKSPACE {
+            if !p.query.is_empty() {
+                p.query = p.query[0..std.text.prev_grapheme(p.query, p.query.len())].clone()
+            }
+        } else if !ctrl && key >= 32 && key < 1114112 && (key < 55296 || key > 57343) {
+            std.text.push_char(mut p.query, std.text.Char(key))
+        }
+        p.cursor = 0
+        return .Draw
+    }
+    let up = key == terminal.KEY_UP || key == 'k' || key == terminal.KEY_PAGE_UP || (ctrl && key == 'u')
+    let down = key == terminal.KEY_DOWN || key == 'j' || key == terminal.KEY_PAGE_DOWN || (ctrl && key == 'd')
+    let step: u64 = if ctrl || key == terminal.KEY_PAGE_DOWN || key == terminal.KEY_PAGE_UP { page_size } else { 1 }
+    if !(p.page is .Browse) {
+        if up { p.scroll -= std.num.min(p.scroll, step) }
+        if down { p.scroll += step }
+        if p.page is .Running { return .Draw }
+        if p.page is .Review && enter { return .Start }
+        if p.page is .Done && key == 'r' && p.failed { return .Start }
+        if key == 'q' || (p.page is .Done && (back || enter)) { return .Quit }
+        if back || key == 'b' || key == 'd' {
+            p.notice = ""
+            if p.page is .Review { p.failed = false }
+            if p.page is .Done && !p.failed { p.selected = Vec.filled(p.selected.len(), false) }
+            p.page = .Browse
+            p.scroll = 0
+        }
+        return .Draw
+    }
+    if key == 'q' { return .Quit }
+    if key == '/' { p.searching = true; return .Draw }
+    if back { p.query = ""; p.cursor = 0 }
+    if key == terminal.KEY_TAB { p.tab = (p.tab + 1) % 4; p.cursor = 0 }
+    if key >= '1' && key <= '4' { p.tab = key.to_u64() - 49; p.cursor = 0 }
+    if enter && count_selected(p) > 0 { return .Plan }
+    if p.visible.is_empty() { return .Draw }
+    if up { p.cursor -= std.num.min(p.cursor, step) }
+    if down { p.cursor = std.num.min(p.cursor + step, p.visible.len() - 1) }
+    let index = p.visible[p.cursor]
+    if ctrl && key == 'a' {
+        let select = false
+        for i in p.visible { if !p.selected[i] { select = true } }
+        for i in p.visible { p.selected[i] = select }
+    } else if key == 'x' || key == ' ' { p.selected[index] = !p.selected[index] }
+    else if key == 'd' { p.page = .Details }
+    else if key == 'y' { return .Copy }
+    else if enter { p.notice = "Select an album with Space first" }
+    .Draw
+}

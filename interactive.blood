@@ -1,0 +1,322 @@
+namespace msr
+
+priv fn command(opt: Options, p: Picker, library: Library, review: bool) -> std.sys.Command
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    if opt.live {
+        cmd.args = ["--msr", "--output", opt.output.clone(), "--ui-events",
+            "--album-cache-ttl", "${opt.ttl}s", "--http-timeout", "${opt.http_timeout}s"]
+    } else {
+        cmd.args = ["--catalog", opt.catalog.clone(), "--output", opt.output.clone(), "--ui-events",
+            "--album-cache-ttl", "${opt.ttl}s"]
+    }
+    if opt.refresh { cmd.args.push("--refresh-albums") }
+    if !opt.legacy_cache.is_empty() {
+        cmd.args.push("--album-cache")
+        cmd.args.push(opt.legacy_cache.clone())
+    }
+    if opt.workers > 0 {
+        cmd.args.push("--workers")
+        cmd.args.push("${opt.workers}")
+    }
+    if review { cmd.args.push("--dry-run") }
+    for i in 0..p.selected.len() {
+        if p.selected[i] {
+            cmd.args.push("--album")
+            cmd.args.push(library.data[i].cid.clone())
+        }
+    }
+    cmd
+}
+
+priv fn report(mut p: Picker, library: Library, text: str, finished: bool) {
+    p.log.clear()
+    let kept: u64 = 0
+    let saved: u64 = 0
+    let total: u64 = 0
+    let complete: Set<str> = Set.new()
+    for line in text.lines() {
+        if line.starts_with("@done ") {
+            let _ = complete.insert(line[6..line.len()].clone())
+            continue
+        }
+        if line.starts_with("Kept ") { kept += 1 }
+        if line.starts_with("Saved ") { saved += 1 }
+        p.log.push(line.clone())
+    }
+    for i in 0..p.selected.len() {
+        if p.selected[i] {
+            let album = library.data[i]
+            total += album.songs.len()
+            if finished && p.failed && complete.contains(key(album.cid)) { p.selected[i] = false }
+        }
+    }
+    let done = kept + saved
+    p.total = total
+    p.done = done
+    p.notice = if p.page is .Review {
+        if p.failed { "Conflicts detected. Check log before starting." }
+        else { "$total tracks    $kept keep    ${total - std.num.min(total, kept)} to archive" }
+    } else { "$done / $total tracks    $saved saved    $kept kept    ${total - std.num.min(total, done)} remaining" }
+}
+
+priv fn work(mut host: terminal.Host, mut p: Picker, library: Library, opt: Options, review: bool) -> bool
+    needs { std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    fails { std.sys.IoError } {
+    let cmd = command(opt, p, library, review)?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true
+    })?
+    p.done = 0
+    p.total = 0
+    p.page = .Running
+    p.notice = if review { "Checking files..." } else { "Starting..." }
+    p.log.clear()
+    p.scroll = 0
+    let buf = std.bytes.Bytes.new()
+    let input: Vec<u8> = Vec.filled(256, 0)
+    let follow = true
+    let start_ns = host.now()
+    loop {
+        p.tick = (host.now() - start_ns) / 80000000
+        let size = host.size()
+        let height = size.ws_row.to_u64()
+        if follow { p.scroll = p.log.len() - std.num.min(p.log.len(), if height > 8 { height - 8 } else { 1 }) }
+        let screen = frame(p, library, size.ws_col.to_u64(), height, opt.output)
+        if !host.write(std.bytes.of_str(screen)) { child.abort(); return false }
+        let n = host.read(host.now() + 40000000, mut input.items.slice_mut(0, 256))
+        if n < 0 || (n > 0 && input.slice(0, n.to_u64()).contains(3)) {
+            child.abort()
+            return false
+        }
+        if n > 0 && input[0] == 'k' && p.scroll > 0 { follow = false; p.scroll -= 1 }
+        if n > 0 && input[0] == 'j' { p.scroll += 1 }
+        let got = child.read_stdout_within(mut buf, 1000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            other => { child.abort(); fail other },
+        }
+        if got == 0 { break }
+        report(mut p, library, std.text.from_utf8_lossy(buf.view_of()), false)
+    }
+    let result = child.close()?
+    p.failed = !(result.status is .Code { code: 0 })
+    p.page = if review { .Review } else { .Done }
+    p.scroll = 0
+    report(mut p, library, std.text.from_utf8_lossy(buf.view_of()), !review)
+    true
+}
+
+priv fn browse(mut host: terminal.Host, library: Library, opt: Options, mut p: Picker) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    fails { std.sys.IoError } {
+    let input: Vec<u8> = Vec.filled(8192, 0)
+    let decoder = terminal.decoder()
+    let bytes = std.bytes.Bytes.new()
+    let graphics = graphics_supported()
+    let previews: Map<str, str> = Map.new()
+    let current = ""
+    let image = ""
+    let pending: u64 = 0
+    let mux: terminal.Mux = if std.sys.Env.var("TMUX") is .Some { .Tmux } else { .None }
+    loop {
+        let size = host.size()
+        let rows = size.ws_row.to_u64()
+        let cols = size.ws_col.to_u64()
+        let height = if rows > 8 { rows - 8 } else { 1 }
+        filter_albums(mut p, library)
+        let screen = frame(p, library, cols, rows, opt.output)
+        if !host.write(std.bytes.of_str(screen)) { return 1 }
+        if graphics {
+            let show = p.page is .Browse && cols >= 84 && rows >= 24 && !p.visible.is_empty()
+            let cid = if show { library.data[p.visible[p.cursor]].cid.clone() } else { "" }
+            if current != cid {
+                current = cid.clone()
+                image = ""
+                pending = if show { host.now() + 150000000 } else { 0 }
+            }
+            if pending > 0 && host.now() >= pending {
+                image = match previews.get_cloned(cid) {
+                    .Some(cached) => cached,
+                    .None => {
+                        let rendered = preview(opt, library.data[p.visible[p.cursor]])
+                        if !rendered.is_empty() { let _ = previews.insert(cid.clone(), rendered.clone()) }
+                        rendered
+                    },
+                }
+                pending = 0
+            }
+            let _ = host.write(std.bytes.of_str(artwork(image, mux, cols, rows)))
+        }
+        let deadline = if bytes.is_empty() { pending } else { host.now() + 35000000 }
+        let n = host.read(deadline, mut input.items.slice_mut(0, 8192))
+        if n < 0 { return 1 }
+        if host.last_read_was_report() { continue }
+        bytes.push_bytes(input[0..n.to_u64()])
+        loop {
+            let ev = terminal.next_event(bytes.view_of(), mut decoder, n == 0)
+            if ev is .None { break }
+            if ev is .Paste { span } && p.searching {
+                p.query.push(std.text.from_utf8_lossy(bytes.view_of()[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
+                continue
+            }
+            let .Key { code, mods, .. } = ev else { continue }
+            if (mods & terminal.MOD_ALT) != 0 { continue }
+            if !p.searching && code == 'i' { current = "" }
+            p.notice = if p.page is .Browse { "" } else { p.notice.clone() }
+            let action = press(mut p, code, (mods & terminal.MOD_CTRL) != 0, height)
+            match action {
+                .Cancel => return 130,
+                .Quit => return if p.failed { 1 } else { 0 },
+                .Draw => (),
+                .Copy => {
+                    let title = library.data[p.visible[p.cursor]].name
+                    let _ = host.write(std.bytes.of_str(terminal.clip_seq_for(title, mux)))
+                    p.notice = "Title sent to clipboard"
+                },
+                .Plan | .Start => {
+                    if graphics { let _ = host.write(std.bytes.of_str(artwork("", mux, cols, rows))) }
+                    let review = action is .Plan
+                    bytes.clear()
+                    decoder = terminal.decoder()
+                    if !work(mut host, mut p, library, opt, review)? { return 130 }
+                    if !review {
+                        p.summary = p.notice.clone()
+                        refresh_status(mut p, library, opt.output)
+                    }
+                    break
+                },
+            }
+            filter_albums(mut p, library)
+        }
+        terminal.decoder_compact(mut decoder, mut bytes)
+    }
+}
+
+priv enum Loaded {
+    Ready { snapshot: Snapshot, notice: str },
+    Cancelled { code: u8 },
+}
+
+priv fn load_catalog_ui(mut host: terminal.Host, opt: Options) -> Loaded
+    needs { std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    fails { std.sys.IoError, std.json.Bad, Problem } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["--load-catalog", "--msr", "--output", opt.output.clone(),
+        "--album-cache-ttl", "${opt.ttl}s", "--http-timeout", "${opt.http_timeout}s"]
+    if opt.refresh { cmd.args.push("--refresh-albums") }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true
+    })?
+    let buf = std.bytes.Bytes.new()
+    let input: Vec<u8> = Vec.filled(256, 0)
+    let stage = "Connecting to Monster Siren..."
+    let start_ns = host.now()
+    loop {
+        let now_ns = host.now()
+        let elapsed_ms = (now_ns - start_ns) / 1000000
+        let tick = (now_ns - start_ns) / 80000000
+        let size = host.size()
+        let screen = loading_frame(stage, tick, elapsed_ms, size.ws_col.to_u64(), size.ws_row.to_u64())
+        if !host.write(std.bytes.of_str(screen)) { child.abort(); return .Cancelled { code: 1 } }
+        let n = host.read(now_ns + 75000000, mut input.items.slice_mut(0, 256))
+        if n < 0 { child.abort(); return .Cancelled { code: 1 } }
+        if n > 0 {
+            let chunk = input.slice(0, n.to_u64())
+            if chunk.contains(3) { child.abort(); return .Cancelled { code: 130 } }
+            if chunk.contains('q') { child.abort(); return .Cancelled { code: 0 } }
+        }
+        let got = child.read_stdout_within(mut buf, 1000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            other => { child.abort(); fail other },
+        }
+        if got == 0 { break }
+        for line in std.text.from_utf8_lossy(buf.view_of()).lines() {
+            if line.starts_with("@stage ") {
+                stage = line[7..line.len()].trim()
+            }
+        }
+    }
+    let result = child.close()?
+    let output = std.text.from_utf8_lossy(buf.view_of())
+    if !(result.status is .Code { code: 0 }) {
+        let messages: Vec<str> = []
+        for line in output.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() && !trimmed.starts_with("@stage ") && !trimmed.starts_with("@catalog ") {
+                messages.push(move trimmed)
+            }
+        }
+        let reason = if messages.is_empty() { "Failed to load Monster Siren catalog" } else { std.text.join(messages, " ") }
+        fail Problem { message: move reason }
+    }
+    let payload = ""
+    let notice = ""
+    for line in output.lines() {
+        if line.starts_with("@catalog ") {
+            payload = line[9..line.len()].clone()
+        } else if !line.starts_with("@stage ") && !line.trim().is_empty() {
+            notice = line.trim()
+        }
+    }
+    if payload.is_empty() { fail Problem { message: "Catalog loader returned no data" } }
+    let snapshot = std.json.decode<Snapshot>(payload)?
+    .Ready { snapshot: move snapshot, notice: move notice }
+}
+
+priv fn run_interactive(mut host: terminal.Host, opt: Options, mut summary: str) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    fails { Problem, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let snapshot: Option<Snapshot> = .None
+    let startup_notice = ""
+    if opt.live {
+        match cached_fresh_snapshot(opt, true) {
+            .Some(cached) => { snapshot = .Some(move cached) },
+            .None => match load_catalog_ui(mut host, opt)? {
+                .Ready { snapshot: loaded, notice } => {
+                    snapshot = .Some(move loaded)
+                    startup_notice = move notice
+                },
+                .Cancelled { code } => return code,
+            },
+        }
+    } else {
+        snapshot = .Some(load_catalog(opt, true)?)
+    }
+    let .Some(snap) = snapshot else { return 1 }
+    let library = snap.library
+    let minutes = (std.sys.Clock.wall().ns / 1000000000 - snap.fetched) / 60
+    let age = if opt.live {
+        if minutes <= 0 { "MSR  just now" } else { "MSR  ${minutes}m ago" }
+    } else {
+        "catalog  ${minutes}m ago"
+    }
+    let p = Picker { live: opt.live, selected: Vec.filled(library.data.len(), false), age: move age, notice: move startup_notice }
+    refresh_status(mut p, library, opt.output)
+    let code = browse(mut host, library, opt, mut p)?
+    summary = p.summary.clone()
+    code
+}
+
+priv fn interactive(mut opt: Options) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    fails { Problem, std.sys.IoError } {
+    opt.output = std.sys.Fs.resolve(opt.output)?
+    if !opt.live { opt.catalog = std.sys.Fs.resolve(opt.catalog)? }
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let summary = ""
+    let failed = ""
+    let code: u8 = 0
+    let ok = true
+    try {
+        code = run_interactive(mut host, opt, mut summary)?
+    } catch {
+        Problem { message } => { failed = message; ok = false },
+        std.sys.IoError { kind, path } => { failed = "$path: ${kind.message()}"; ok = false },
+        std.json.Bad { at, .. } => { failed = "Invalid catalog or manifest at byte $at"; ok = false },
+        std.Malformed { at } => { failed = "Invalid UTF-8 at byte $at"; ok = false },
+    }
+    let _ = host.close()
+    if !ok { fail Problem { message: move failed } }
+    if !summary.is_empty() { std.sys.Stdio.write_out("$summary\n${opt.output}\n")? }
+    code
+}

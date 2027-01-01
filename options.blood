@@ -1,0 +1,139 @@
+namespace msr
+
+priv struct Options {
+    live: bool = false,
+    interactive: bool = false,
+    events: bool = false,
+    load_catalog: bool = false,
+    catalog: str = "",
+    legacy_cache: str = "",
+    output: str = "./MonsterSiren",
+    albums: Vec<str> = [],
+    all: bool = false,
+    incomplete: bool = false,
+    verify: bool = false,
+    dry: bool = false,
+    refresh: bool = false,
+    ttl: i64 = 86400,
+    http_timeout: i64 = 120,
+    workers: u64 = 0,
+}
+
+priv fn seconds(value: str) -> i64 fails { Problem } {
+    if value == "0" { return 0 }
+    let unit: i64 = if value.ends_with("h") { 3600 }
+        else if value.ends_with("m") { 60 }
+        else if value.ends_with("s") { 1 }
+        else { fail Problem { message: "Expected a duration like 24h, 30m, 5s or 0" } }
+    let amount = std.num.parse_i64(value[0..value.len() - 1]) ?? 1000000001
+    if amount > 1000000000 { fail Problem { message: "Invalid duration $value" } }
+    if amount <= 0 { 0 } else { amount * unit }
+}
+
+priv fn options(args: Vec<str>, tty: bool) -> Options fails { Problem } {
+    let opt = Options {}
+    let explicit_live = false
+    let choose_flag = false
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        match flag {
+            "--msr" => { opt.live = true; explicit_live = true },
+            "--tui" => opt.interactive = true,
+            "--choose-albums" | "--choose-albums=true" => choose_flag = true,
+            "--ui-events" => opt.events = true,
+            "--load-catalog" => opt.load_catalog = true,
+            "verify" => opt.verify = true,
+            "--all" | "--choose-albums=false" => opt.all = true,
+            "--incomplete" => opt.incomplete = true,
+            "--dry-run" => opt.dry = true,
+            "--refresh-albums" => opt.refresh = true,
+            _ => {
+                if i == args.len() { fail Problem { message: "Missing value or unknown option $flag" } }
+                let value = args[i]
+                i += 1
+                match flag {
+                    "--catalog" => opt.catalog = value.clone(),
+                    "--output" => opt.output = value.clone(),
+                    "--album" => opt.albums.push(value.clone()),
+                    "--albums" => for name in value.split(",") {
+                        let trimmed = name.trim()
+                        if !trimmed.is_empty() { opt.albums.push(move trimmed) }
+                    },
+                    "--album-cache" => opt.legacy_cache = value.clone(),
+                    "--workers" => {
+                        opt.workers = std.num.parse_u64(value) ?? 0
+                        if opt.workers == 0 { fail Problem { message: "Expected positive workers" } }
+                    },
+                    "--album-cache-ttl" => opt.ttl = seconds(value)?,
+                    "--http-timeout" => {
+                        opt.http_timeout = seconds(value)?
+                        if opt.http_timeout <= 0 { fail Problem { message: "Expected positive --http-timeout" } }
+                    },
+                    _ => fail Problem { message: "Unknown option $flag" },
+                }
+            },
+        }
+    }
+    if explicit_live && !opt.catalog.is_empty() {
+        fail Problem { message: "Choose either --msr or --catalog, not both" }
+    }
+    if explicit_live && opt.verify {
+        fail Problem { message: "verify runs offline; omit --msr" }
+    }
+    if opt.catalog.is_empty() && !opt.verify {
+        opt.live = true
+    }
+    if opt.output.is_empty() { fail Problem { message: "Expected a destination" } }
+    if opt.load_catalog { return opt }
+    if choose_flag && opt.albums.is_empty() && !opt.all && !opt.incomplete && !opt.verify {
+        opt.interactive = true
+    }
+    if tty && !opt.verify && !opt.all && !opt.incomplete && opt.albums.is_empty() && !opt.dry && !opt.events {
+        opt.interactive = true
+    }
+    if opt.interactive && (opt.verify || opt.all || opt.incomplete || !opt.albums.is_empty() || opt.events || opt.dry) {
+        fail Problem { message: "Use --tui with no batch scope" }
+    }
+    if opt.verify && opt.albums.is_empty() && !opt.incomplete { opt.all = true }
+    if (opt.all && opt.incomplete) || ((opt.all || opt.incomplete) && !opt.albums.is_empty())
+        || (!opt.interactive && !opt.all && !opt.incomplete && opt.albums.is_empty()) {
+        fail Problem { message: "Choose one scope (--album, --albums, --all, --incomplete, --tui or verify)" }
+    }
+    opt
+}
+
+priv fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("msr-archiver [--msr | --catalog FILE] [--tui | --album NAME_OR_CID | --albums CSV | --all | --incomplete] [--output DIR] [--workers N] [--dry-run] [--refresh-albums] [--album-cache-ttl 24h] [--http-timeout 2m] [--album-cache LEGACY_FILE]")
+    std.sys.Stdio.eprintln("msr-archiver verify [--output DIR] [--catalog FILE] [--album NAME_OR_CID]")
+}
+
+test "cache lifetimes accept units and disable expiry at zero" {
+    assert seconds("24h")? == 86400
+    assert seconds("30m")? == 1800
+    assert seconds("5s")? == 5
+    assert seconds("0")? == 0
+    assert seconds("-2h")? == 0
+    let invalid: Option<i64> = try seconds("never")
+    assert invalid is .None
+}
+
+test "batch scope is explicit and unique" {
+    let missing_local: Option<Options> = try options(["--catalog", "albums.json"], false)
+    let missing_live: Option<Options> = try options([], false)
+    let both: Option<Options> = try options(["--catalog", "albums.json", "--all", "--album", "001"], false)
+    let conflict_src: Option<Options> = try options(["--msr", "--catalog", "albums.json", "--all"], false)
+    let zero: Option<Options> = try options(["--catalog", "albums.json", "--all", "--workers", "0"], false)
+    let zero_timeout: Option<Options> = try options(["--all", "--http-timeout", "0"], false)
+    assert missing_local is .None && missing_live is .None && both is .None
+    assert conflict_src is .None && zero is .None && zero_timeout is .None
+    let opt = options(["--albums", "曲, 002", "--catalog", "albums.json", "--album", "A,B"], false)?
+    assert !opt.live && opt.albums.len() == 3 && opt.albums[1] == "002" && opt.albums[2] == "A,B"
+    let live_tui = options([], true)?
+    assert live_tui.live && live_tui.interactive
+    let live_batch = options(["--album", "5197", "--http-timeout", "2m"], false)?
+    assert live_batch.live && !live_batch.interactive && live_batch.http_timeout == 120
+    let offline_verify = options(["verify"], false)?
+    assert offline_verify.verify && !offline_verify.live
+}
