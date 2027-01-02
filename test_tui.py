@@ -81,16 +81,33 @@ class PickerTest(unittest.TestCase):
         self.assertEqual(len(list(self.data.output.glob("*/*.flac"))), 4)
 
     def test_graphics_and_clipboard(self):
-        self.start(drop_env=("KITTY_WINDOW_ID", "HERDR_ENV", "TMUX"), TERM_PROGRAM="ghostty")
+        self.start(drop_env=("KITTY_WINDOW_ID", "HERDR_ENV", "TMUX", "REX_BLOCK"), TERM_PROGRAM="ghostty")
         self.expect("\x1b[6;87H\x1b_Ga=T,f=100")
         self.expect("]52;c;", "y")
         self.expect("\x1b[6;87H\x1b_Ga=T,f=100", "i")
         self.expect("1 hidden", " /소리")
         self.expect("No matches", "x")
 
+    def test_rex_graphics(self):
+        self.start(
+            drop_env=("KITTY_WINDOW_ID", "HERDR_ENV", "TMUX", "WT_SESSION", "WT_PROFILE_ID", "NO_COLOR"),
+            TERM="xterm-256color",
+            TERM_PROGRAM="rex",
+            REX_BLOCK="block:test",
+        )
+        self.expect("\x1b[6;87H\x1b_Ga=T,f=100")
+
+    def test_kitty_probe_graphics(self):
+        self.start(
+            drop_env=("KITTY_WINDOW_ID", "TERM_PROGRAM", "REX_BLOCK", "HERDR_ENV", "TMUX", "WT_SESSION", "WT_PROFILE_ID", "NO_COLOR"),
+            TERM="xterm-256color",
+        )
+        out = self.expect("\x1b[6;87H\x1b_Ga=T,f=100", "\x1b_Gi=31337;OK\x1b\\\x1b[?61;4;6c")
+        self.assertNotIn(b"\x1bP0;1;0q", out)
+
     def test_herdr_graphics(self):
         self.start(
-            drop_env=("KITTY_WINDOW_ID", "WT_SESSION", "WT_PROFILE_ID", "NO_COLOR"),
+            drop_env=("KITTY_WINDOW_ID", "WT_SESSION", "WT_PROFILE_ID", "REX_BLOCK", "NO_COLOR"),
             TERM="xterm-256color",
             TERM_PROGRAM="herdr",
             HERDR_ENV="1",
@@ -103,7 +120,7 @@ class PickerTest(unittest.TestCase):
 
     def test_herdr_windows_terminal_halfblock(self):
         self.start(
-            drop_env=("KITTY_WINDOW_ID", "WT_SESSION", "TMUX", "NO_COLOR"),
+            drop_env=("KITTY_WINDOW_ID", "WT_SESSION", "TMUX", "REX_BLOCK", "NO_COLOR"),
             TERM="xterm-256color",
             TERM_PROGRAM="herdr",
             HERDR_ENV="1",
@@ -119,7 +136,7 @@ class PickerTest(unittest.TestCase):
 
     def test_sixel_graphics(self):
         self.start(
-            drop_env=("KITTY_WINDOW_ID", "TERM_PROGRAM", "HERDR_ENV", "TMUX", "NO_COLOR"),
+            drop_env=("KITTY_WINDOW_ID", "TERM_PROGRAM", "REX_BLOCK", "HERDR_ENV", "TMUX", "NO_COLOR"),
             TERM="xterm-256color",
             WT_SESSION="test-wt",
         )
@@ -128,7 +145,7 @@ class PickerTest(unittest.TestCase):
 
     def test_halfblock_fallback(self):
         self.start(
-            drop_env=("KITTY_WINDOW_ID", "TERM_PROGRAM", "HERDR_ENV", "TMUX", "NO_COLOR", "WT_SESSION", "WT_PROFILE_ID"),
+            drop_env=("KITTY_WINDOW_ID", "TERM_PROGRAM", "REX_BLOCK", "HERDR_ENV", "TMUX", "NO_COLOR", "WT_SESSION", "WT_PROFILE_ID"),
             TERM="xterm-256color",
         )
         out = self.expect("\x1b[6;87H\x1b[38;2;", "\x1b[?61;6;7;22c")
