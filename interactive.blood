@@ -82,7 +82,7 @@ priv fn work(mut host: terminal.Host, mut p: Picker, library: Library, opt: Opti
         let size = host.size()
         let height = size.ws_row.to_u64()
         if follow { p.scroll = p.log.len() - std.num.min(p.log.len(), if height > 8 { height - 8 } else { 1 }) }
-        let screen = frame(p, library, size.ws_col.to_u64(), height, opt.output)
+        let screen = frame(p, library, size.ws_col.to_u64(), height, opt.output, false)
         if !host.write(std.bytes.of_str(screen)) { child.abort(); return false }
         let n = host.read(host.now() + 40000000, mut input.items.slice_mut(0, 256))
         if n < 0 || (n > 0 && input.slice(0, n.to_u64()).contains(3)) {
@@ -112,40 +112,53 @@ priv fn browse(mut host: terminal.Host, library: Library, opt: Options, mut p: P
     let input: Vec<u8> = Vec.filled(8192, 0)
     let decoder = terminal.decoder()
     let bytes = std.bytes.Bytes.new()
-    let graphics = graphics_supported()
+    let cover_mode = initial_cover_mode()
     let previews: Map<str, str> = Map.new()
     let current = ""
     let image = ""
     let pending: u64 = 0
-    let mux: terminal.Mux = if std.sys.Env.var("TMUX") is .Some { .Tmux } else { .None }
+    let mux: terminal.Mux = if !in_herdr() && !std.sys.Env.var("TMUX").unwrap_or("").is_empty() {
+        .Tmux
+    } else {
+        .None
+    }
+    if cover_mode is .Blocks && !in_herdr() {
+        let _ = host.write(std.bytes.of_str("\x1b[c"))
+    }
     loop {
         let size = host.size()
         let rows = size.ws_row.to_u64()
         let cols = size.ws_col.to_u64()
         let height = if rows > 8 { rows - 8 } else { 1 }
         filter_albums(mut p, library)
-        let screen = frame(p, library, cols, rows, opt.output)
+        let graphics = !(cover_mode is .None)
+        let screen = frame(p, library, cols, rows, opt.output, graphics)
         if !host.write(std.bytes.of_str(screen)) { return 1 }
         if graphics {
-            let show = p.page is .Browse && cols >= 84 && rows >= 24 && !p.visible.is_empty()
-            let cid = if show { library.data[p.visible[p.cursor]].cid.clone() } else { "" }
-            if current != cid {
-                current = cid.clone()
+            let show = p.page is .Browse && cols >= ARTWORK_MIN_COLS && rows >= ARTWORK_MIN_ROWS && !p.visible.is_empty()
+            let side = if cover_mode is .Sixel { sixel_side(size) } else { 0 }
+            let key = if show {
+                let cid = library.data[p.visible[p.cursor]].cid
+                if cover_mode is .Sixel { "$cid:$side" } else { cid.clone() }
+            } else { "" }
+            if current != key {
+                current = key.clone()
                 image = ""
                 pending = if show { host.now() + 150000000 } else { 0 }
             }
             if pending > 0 && host.now() >= pending {
-                image = match previews.get_cloned(cid) {
+                image = match previews.get_cloned(key) {
                     .Some(cached) => cached,
                     .None => {
-                        let rendered = preview(opt, library.data[p.visible[p.cursor]])
-                        if !rendered.is_empty() { let _ = previews.insert(cid.clone(), rendered.clone()) }
+                        let rendered = preview(opt, library.data[p.visible[p.cursor]], cover_mode, side)
+                        if !rendered.is_empty() { let _ = previews.insert(key.clone(), rendered.clone()) }
                         rendered
                     },
                 }
                 pending = 0
             }
-            let _ = host.write(std.bytes.of_str(artwork(image, mux, cols, rows)))
+            let art = artwork(image, cover_mode, mux, cols)
+            if !art.is_empty() { let _ = host.write(std.bytes.of_str(art)) }
         }
         let deadline = if bytes.is_empty() { pending } else { host.now() + 35000000 }
         let n = host.read(deadline, mut input.items.slice_mut(0, 8192))
@@ -155,6 +168,18 @@ priv fn browse(mut host: terminal.Host, library: Library, opt: Options, mut p: P
         loop {
             let ev = terminal.next_event(bytes.view_of(), mut decoder, n == 0)
             if ev is .None { break }
+            if ev is .DeviceAttrs && cover_mode is .Blocks {
+                let span = decoder.last_span
+                let off = span.off.to_u64()
+                let end = off + span.len.to_u64()
+                if end <= bytes.len() && da1_has_sixel(bytes.view_of()[off..end]) {
+                    cover_mode = .Sixel
+                    previews.clear()
+                    current = ""
+                    image = ""
+                }
+                continue
+            }
             if ev is .Paste { span } && p.searching {
                 p.query.push(std.text.from_utf8_lossy(bytes.view_of()[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
                 continue
@@ -174,7 +199,10 @@ priv fn browse(mut host: terminal.Host, library: Library, opt: Options, mut p: P
                     p.notice = "Title sent to clipboard"
                 },
                 .Plan | .Start => {
-                    if graphics { let _ = host.write(std.bytes.of_str(artwork("", mux, cols, rows))) }
+                    if graphics {
+                        let clear = artwork("", cover_mode, mux, cols)
+                        if !clear.is_empty() { let _ = host.write(std.bytes.of_str(clear)) }
+                    }
                     let review = action is .Plan
                     bytes.clear()
                     decoder = terminal.decoder()

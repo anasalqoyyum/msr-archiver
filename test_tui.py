@@ -33,11 +33,15 @@ class PickerTest(unittest.TestCase):
         termios.tcsetwinsize(self.slave, (25, 105))
         self.original = termios.tcgetattr(self.slave)
 
-    def start(self, **env):
+    def start(self, drop_env=(), **env):
+        merged = dict(os.environ, TERM="xterm-256color")
+        for key in drop_env:
+            merged.pop(key, None)
+        merged.update(env)
         self.app = subprocess.Popen(
             [archive.BINARY, "--catalog", self.data.catalog, "--output", self.data.output],
             stdin=self.slave, stdout=self.slave, stderr=self.slave, start_new_session=True,
-            env=dict(os.environ, TERM="xterm-256color") | env)
+            env=merged)
         self.addCleanup(self.stop)
         self.expect(archive.ALBUM)
 
@@ -77,12 +81,60 @@ class PickerTest(unittest.TestCase):
         self.assertEqual(len(list(self.data.output.glob("*/*.flac"))), 4)
 
     def test_graphics_and_clipboard(self):
-        self.start(TERM_PROGRAM="ghostty", TMUX="")
-        self.expect("_Ga=T,f=100")
+        self.start(drop_env=("KITTY_WINDOW_ID", "HERDR_ENV", "TMUX"), TERM_PROGRAM="ghostty")
+        self.expect("\x1b[6;87H\x1b_Ga=T,f=100")
         self.expect("]52;c;", "y")
-        self.expect("_Ga=T,f=100", "i")
+        self.expect("\x1b[6;87H\x1b_Ga=T,f=100", "i")
         self.expect("1 hidden", " /소리")
         self.expect("No matches", "x")
+
+    def test_herdr_graphics(self):
+        self.start(
+            drop_env=("KITTY_WINDOW_ID", "WT_SESSION", "WT_PROFILE_ID", "NO_COLOR"),
+            TERM="xterm-256color",
+            TERM_PROGRAM="herdr",
+            HERDR_ENV="1",
+            TMUX="/tmp/tmux-test,1,0",
+        )
+        out = self.expect("\x1b[6;87H\x1b_Ga=T,f=100")
+        self.assertNotIn(b"\x1bPtmux;", out)
+        clip = self.expect("\x1b]52;c;", "y")
+        self.assertNotIn(b"\x1bPtmux;", clip)
+
+    def test_herdr_windows_terminal_halfblock(self):
+        self.start(
+            drop_env=("KITTY_WINDOW_ID", "WT_SESSION", "TMUX", "NO_COLOR"),
+            TERM="xterm-256color",
+            TERM_PROGRAM="herdr",
+            HERDR_ENV="1",
+            WT_PROFILE_ID="test-wt-profile",
+        )
+        out = self.expect("\x1b[6;87H\x1b[38;2;")
+        self.assertIn("▀".encode(), out)
+        self.assertNotIn(b"\x1b_G", out)
+        self.assertNotIn(b"\x1bP0;1;0q", out)
+        self.assertNotIn(b"\x1b[c", out)
+        clip = self.expect("\x1b]52;c;", "y")
+        self.assertNotIn(b"\x1bPtmux;", clip)
+
+    def test_sixel_graphics(self):
+        self.start(
+            drop_env=("KITTY_WINDOW_ID", "TERM_PROGRAM", "HERDR_ENV", "TMUX", "NO_COLOR"),
+            TERM="xterm-256color",
+            WT_SESSION="test-wt",
+        )
+        out = self.expect('\x1b[6;87H\x1bP0;1;0q"1;1;', "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42c")
+        self.assertIn(b"\x1b\\", out)
+
+    def test_halfblock_fallback(self):
+        self.start(
+            drop_env=("KITTY_WINDOW_ID", "TERM_PROGRAM", "HERDR_ENV", "TMUX", "NO_COLOR", "WT_SESSION", "WT_PROFILE_ID"),
+            TERM="xterm-256color",
+        )
+        out = self.expect("\x1b[6;87H\x1b[38;2;", "\x1b[?61;6;7;22c")
+        self.assertIn("▀".encode(), out)
+        self.assertNotIn(b"\x1b_G", out)
+        self.assertNotIn(b"\x1bP0;1;0q", out)
 
     def test_retry(self):
         song = self.data.root / self.data.songs[1]["audio"]

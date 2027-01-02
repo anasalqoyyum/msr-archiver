@@ -1,34 +1,260 @@
 namespace msr
 
-priv fn graphics_supported() -> bool needs { std.sys.Env } {
-    let term = std.sys.Env.var("TERM").unwrap_or("")
-    let program = std.sys.Env.var("TERM_PROGRAM").unwrap_or("")
-    term.contains("kitty") || term.contains("ghostty") || program == "ghostty"
-        || std.sys.Env.var("KITTY_WINDOW_ID") is .Some
+priv const ARTWORK_ROW: u64 = 6
+priv const ARTWORK_ROWS: u64 = 8
+priv const ARTWORK_COLS: u64 = 16
+priv const ARTWORK_MIN_COLS: u64 = 84
+priv const ARTWORK_MIN_ROWS: u64 = 16
+
+@derive(Copy, Eq)
+priv enum CoverMode { None, Kitty, Sixel, Blocks }
+
+priv fn in_herdr() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("TERM_PROGRAM").unwrap_or("") == "herdr"
+        || std.sys.Env.var("HERDR_ENV").unwrap_or("") == "1"
 }
 
-priv fn scale_preview(source: str) -> str needs { std.sys.Process } {
+priv fn in_windows_terminal() -> bool needs { std.sys.Env } {
+    !std.sys.Env.var("WT_SESSION").unwrap_or("").is_empty()
+        || !std.sys.Env.var("WT_PROFILE_ID").unwrap_or("").is_empty()
+}
+
+priv fn initial_cover_mode() -> CoverMode needs { std.sys.Env } {
+    let term = std.sys.Env.var("TERM").unwrap_or("")
+    if term == "dumb" || !std.sys.Env.var("NO_COLOR").unwrap_or("").is_empty() {
+        return .None
+    }
+    let program = std.sys.Env.var("TERM_PROGRAM").unwrap_or("")
+    if term.contains("kitty") || term.contains("ghostty")
+        || program == "ghostty" || program == "WezTerm"
+        || (in_herdr() && !in_windows_terminal())
+        || std.sys.Env.var("KITTY_WINDOW_ID") is .Some {
+        return .Kitty
+    }
+    .Blocks
+}
+
+priv fn da1_has_sixel(raw: [u8]) -> bool {
+    if raw.len() < 4 || raw[0] != 27 || raw[1] != '[' || raw[2] != '?' || raw[raw.len() - 1] != 'c' {
+        return false
+    }
+    let param_idx: u64 = 0
+    let val: u64 = 0
+    let has_digit = false
+    for i in 3..raw.len() {
+        let b = raw[i]
+        if b >= '0' && b <= '9' {
+            val = val * 10 + (b - '0').to_u64()
+            has_digit = true
+        } else if b == ';' || b == 'c' {
+            if param_idx > 0 && has_digit && val == 4 { return true }
+            param_idx += 1
+            val = 0
+            has_digit = false
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+priv fn sixel_side(size: terminal.Winsize) -> u64 {
+    let cols = size.ws_col.to_u64()
+    let rows = size.ws_row.to_u64()
+    let xp = size.ws_xpixel.to_u64()
+    let yp = size.ws_ypixel.to_u64()
+    if cols == 0 || rows == 0 || xp == 0 || yp == 0 { return 120 }
+    let box_w = xp * ARTWORK_COLS / cols
+    let box_h = yp * ARTWORK_ROWS / rows
+    let raw = std.num.min(box_w, box_h)
+    let clamped = std.num.min(std.num.max(raw, 48), 288)
+    (clamped / 6) * 6
+}
+
+priv fn run_ffmpeg_bytes(move args: Vec<str>, limit: u64) -> Option<Vec<u8>> needs { std.sys.Process } {
     let cmd = std.sys.command("ffmpeg")
     cmd.timeout_ns = 2000000000
-    cmd.args = ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist",
-        "png_pipe,jpeg_pipe,webp_pipe", "-i", source.clone(), "-frames:v", "1", "-vf", "scale=192:192",
-        "-threads", "1", "-c:v", "png", "-f", "image2pipe", "-"]
-    let result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 262144)
-    let .Some(image) = result else { return "" }
-    if !(image.status is .Code { code: 0 }) || image.truncated { return "" }
-    std.enc.base64_str(image.stdout, .Standard)
+    cmd.args = move args
+    let result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, limit)
+    let .Some(image) = result else { return .None }
+    if !(image.status is .Code { code: 0 }) || image.truncated { return .None }
+    .Some(move image.stdout)
 }
 
-priv fn preview(opt: Options, album: Release) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+priv fn scale_kitty(source: str) -> str needs { std.sys.Process } {
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist",
+        "png_pipe,jpeg_pipe,webp_pipe", "-i", source.clone(), "-frames:v", "1", "-vf", "scale=192:192",
+        "-threads", "1", "-c:v", "png", "-f", "image2pipe", "-"]
+    let .Some(png) = run_ffmpeg_bytes(move args, 262144) else { return "" }
+    std.enc.base64_str(png, .Standard)
+}
+
+priv fn push_sixel_run(mut out: std.bytes.Bytes, ch: u8, count: u64) {
+    if count == 0 { return }
+    if count >= 4 {
+        out.push_byte('!')
+        out.push_u64(count)
+        out.push_byte(ch)
+        return
+    }
+    for _ in 0..count { out.push_byte(ch) }
+}
+
+priv fn encode_sixel(rgb: [u8], width: u64, height: u64) -> str {
+    if width == 0 || height == 0 || rgb.len() < width * height * 3 { return "" }
+    let pixels = width * height
+    let palette: Vec<u32> = []
+    let lookup: Map<u32, u8> = Map.new()
+    let indices: Vec<u8> = Vec.with_capacity(pixels)
+    for i in 0..pixels {
+        let off = i * 3
+        let key: u32 = (rgb[off].to_u32() << 16) | (rgb[off + 1].to_u32() << 8) | rgb[off + 2].to_u32()
+        let idx: u8 = match lookup.get_cloned(key) {
+            .Some(existing) => existing,
+            .None => if palette.len() < 256 {
+                let next = palette.len().to_u8()
+                palette.push(key)
+                let _ = lookup.insert(key, next)
+                next
+            } else { 0u8 },
+        }
+        indices.push(idx)
+    }
+    let out = std.bytes.Bytes.with_capacity(pixels / 2 + 512)
+    out.push_str("\x1bP0;1;0q\"1;1;")
+    out.push_u64(width)
+    out.push_byte(';')
+    out.push_u64(height)
+    for ci in 0..palette.len() {
+        let c = palette[ci]
+        let r = (((c >> 16) & 255).to_u64() * 100 + 127) / 255
+        let g = (((c >> 8) & 255).to_u64() * 100 + 127) / 255
+        let b = ((c & 255).to_u64() * 100 + 127) / 255
+        out.push_byte('#')
+        out.push_u64(ci)
+        out.push_str(";2;")
+        out.push_u64(r)
+        out.push_byte(';')
+        out.push_u64(g)
+        out.push_byte(';')
+        out.push_u64(b)
+    }
+    let used: Vec<bool> = Vec.filled(palette.len(), false)
+    let band: u64 = 0
+    while band < height {
+        let band_h = std.num.min(6, height - band)
+        for ci in 0..used.len() { used[ci] = false }
+        for dy in 0..band_h {
+            let row_off = (band + dy) * width
+            for x in 0..width {
+                used[indices[row_off + x].to_u64()] = true
+            }
+        }
+        let first_color = true
+        for ci in 0..palette.len() {
+            if !used[ci] { continue }
+            if !first_color { out.push_byte('$') }
+            first_color = false
+            out.push_byte('#')
+            out.push_u64(ci)
+            let run_ch: u8 = 0
+            let run_len: u64 = 0
+            for x in 0..width {
+                let bits: u8 = 0
+                for dy in 0..band_h {
+                    if indices[(band + dy) * width + x].to_u64() == ci {
+                        bits = bits | (1u8 << dy.to_u8())
+                    }
+                }
+                let ch: u8 = 63u8 + bits
+                if run_len == 0 {
+                    run_ch = ch
+                    run_len = 1
+                } else if ch == run_ch {
+                    run_len += 1
+                } else {
+                    push_sixel_run(mut out, run_ch, run_len)
+                    run_ch = ch
+                    run_len = 1
+                }
+            }
+            if run_ch != 63u8 { push_sixel_run(mut out, run_ch, run_len) }
+        }
+        if band + 6 < height { out.push_byte('-') }
+        band += 6
+    }
+    out.push_str("\x1b\\")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn scale_sixel(source: str, side: u64) -> str needs { std.sys.Process } {
+    let filter = "[0:v]scale=${side}:${side}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64:reserve_transparent=0[p];[s1][p]paletteuse=dither=floyd_steinberg"
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist",
+        "png_pipe,jpeg_pipe,webp_pipe", "-i", source.clone(), "-frames:v", "1", "-filter_complex", filter,
+        "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    let .Some(rgb) = run_ffmpeg_bytes(move args, 524288) else { return "" }
+    encode_sixel(rgb, side, side)
+}
+
+priv fn encode_blocks(rgb: [u8], cols: u64, rows: u64) -> str {
+    let px_h = rows * 2
+    if cols == 0 || rows == 0 || rgb.len() < cols * px_h * 3 { return "" }
+    let out = std.bytes.Bytes.with_capacity(cols * rows * 40)
+    for r in 0..rows {
+        if r > 0 { out.push_byte('\n') }
+        let top_row = (r * 2) * cols
+        let bot_row = (r * 2 + 1) * cols
+        for x in 0..cols {
+            let t = (top_row + x) * 3
+            let b = (bot_row + x) * 3
+            out.push_str("\x1b[38;2;")
+            out.push_u64(rgb[t].to_u64())
+            out.push_byte(';')
+            out.push_u64(rgb[t + 1].to_u64())
+            out.push_byte(';')
+            out.push_u64(rgb[t + 2].to_u64())
+            out.push_str(";48;2;")
+            out.push_u64(rgb[b].to_u64())
+            out.push_byte(';')
+            out.push_u64(rgb[b + 1].to_u64())
+            out.push_byte(';')
+            out.push_u64(rgb[b + 2].to_u64())
+            out.push_str("m▀")
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn scale_blocks(source: str) -> str needs { std.sys.Process } {
+    let px_h = ARTWORK_ROWS * 2
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist",
+        "png_pipe,jpeg_pipe,webp_pipe", "-i", source.clone(), "-frames:v", "1", "-vf",
+        "scale=${ARTWORK_COLS}:${px_h}:flags=area", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    let .Some(rgb) = run_ffmpeg_bytes(move args, 65536) else { return "" }
+    encode_blocks(rgb, ARTWORK_COLS, ARTWORK_ROWS)
+}
+
+priv fn scale_preview(source: str, mode: CoverMode, side: u64) -> str needs { std.sys.Process } {
+    match mode {
+        .Kitty => scale_kitty(source),
+        .Sixel => scale_sixel(source, side),
+        .Blocks => scale_blocks(source),
+        .None => "",
+    }
+}
+
+priv fn preview(opt: Options, album: Release, mode: CoverMode, side: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if mode is .None { return "" }
     if !opt.live {
         let root = std.path.parent(opt.catalog) ?? "."
         let source = input_file(root, album.cover) ?? ""
         if source.is_empty() { return "" }
-        return scale_preview(source)
+        return scale_preview(source, mode, side)
     }
     let local_cover = "${opt.output}/${safe_name(album.name)}/cover.png"
     if std.sys.Fs.exists(local_cover) ?? false {
-        return scale_preview(local_cover)
+        return scale_preview(local_cover, mode, side)
     }
     let tmp_dir = std.sys.Env.var("TMPDIR").unwrap_or("/tmp")
     let (pid, nonce) = std.sys.Fs.temp_seed("$tmp_dir/msr-preview")
@@ -38,23 +264,84 @@ priv fn preview(opt: Options, album: Release) -> str needs { std.sys.Fs, std.sys
     let .Some(bytes) = fetched else { return "" }
     let written: Option<()> = try std.sys.Fs.write(tmp, bytes)
     if written is .None { return "" }
-    scale_preview(tmp)
+    scale_preview(tmp, mode, side)
 }
 
-priv fn artwork(data: str, mux: terminal.Mux, cols: u64, rows: u64) -> str {
-    let out = std.bytes.Bytes.new()
-    terminal.write_passthrough(mut out, "\x1b_Ga=d,d=I,i=77531,q=2\x1b\\", mux)
-    if !data.is_empty() {
-        out.push_str("\x1b[${rows - 9};${cols - 18}H")
-        let pos: u64 = 0
-        while pos < data.len() {
-            let end = std.num.min(pos + 4096, data.len())
-            let more = if end == data.len() { "0" } else { "1" }
-            let first = if pos == 0 { "a=T,f=100,i=77531,c=16,r=8,C=1,q=2," } else { "" }
-            let chunk = "\x1b_G${first}m=$more;${data[pos..end]}\x1b\\"
-            terminal.write_passthrough(mut out, chunk, mux)
-            pos = end
-        }
+priv fn artwork(data: str, mode: CoverMode, mux: terminal.Mux, cols: u64) -> str {
+    match mode {
+        .None => "",
+        .Kitty => {
+            let out = std.bytes.Bytes.new()
+            terminal.write_passthrough(mut out, "\x1b_Ga=d,d=I,i=77531,q=2\x1b\\", mux)
+            if !data.is_empty() && cols >= ARTWORK_MIN_COLS {
+                out.push_str("\x1b[${ARTWORK_ROW};${cols - ARTWORK_COLS - 2}H")
+                let pos: u64 = 0
+                while pos < data.len() {
+                    let end = std.num.min(pos + 4096, data.len())
+                    let more = if end == data.len() { "0" } else { "1" }
+                    let first = if pos == 0 { "a=T,f=100,i=77531,c=${ARTWORK_COLS},r=${ARTWORK_ROWS},C=1,q=2," } else { "" }
+                    let chunk = "\x1b_G${first}m=$more;${data[pos..end]}\x1b\\"
+                    terminal.write_passthrough(mut out, chunk, mux)
+                    pos = end
+                }
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        },
+        .Sixel => {
+            if data.is_empty() || cols < ARTWORK_MIN_COLS { return "" }
+            "\x1b[${ARTWORK_ROW};${cols - ARTWORK_COLS - 2}H$data"
+        },
+        .Blocks => {
+            if data.is_empty() || cols < ARTWORK_MIN_COLS { return "" }
+            let col = cols - ARTWORK_COLS - 2
+            let out = std.bytes.Bytes.with_capacity(data.len() + 128)
+            let row: u64 = 0
+            for line in data.lines() {
+                if row >= ARTWORK_ROWS { break }
+                out.push_str("\x1b[${ARTWORK_ROW + row};${col}H")
+                out.push_str(line)
+                row += 1
+            }
+            out.push_str("\x1b[0m")
+            std.bytes.Bytes.into_str_lossy(move out)
+        },
     }
-    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "artwork places cover in top right across kitty, sixel, and blocks" {
+    let placed = artwork("AAAA", .Kitty, .None, 105)
+    assert placed == "\x1b_Ga=d,d=I,i=77531,q=2\x1b\\\x1b[6;87H\x1b_Ga=T,f=100,i=77531,c=16,r=8,C=1,q=2,m=0;AAAA\x1b\\"
+    assert artwork("", .Kitty, .None, 105) == "\x1b_Ga=d,d=I,i=77531,q=2\x1b\\"
+    assert artwork("AAAA", .Kitty, .None, 80) == "\x1b_Ga=d,d=I,i=77531,q=2\x1b\\"
+    assert artwork("\x1bP0;1;0q#0~\x1b\\", .Sixel, .None, 105) == "\x1b[6;87H\x1bP0;1;0q#0~\x1b\\"
+    assert artwork("", .Sixel, .None, 105) == ""
+    assert artwork("row0\nrow1", .Blocks, .None, 105) == "\x1b[6;87Hrow0\x1b[7;87Hrow1\x1b[0m"
+    assert artwork("row0", .Blocks, .None, 80) == ""
+}
+
+test "da1_has_sixel detects sixel attribute only in feature list" {
+    assert da1_has_sixel(std.bytes.of_str("\x1b[?61;4;6;7;14;21;22;23;24;28;32;42c"))
+    assert da1_has_sixel(std.bytes.of_str("\x1b[?62;1;4c"))
+    assert !da1_has_sixel(std.bytes.of_str("\x1b[?61;6;7;14;21;22;24c"))
+    assert !da1_has_sixel(std.bytes.of_str("\x1b[?4;6c"))
+    assert !da1_has_sixel(std.bytes.of_str("\x1b[?61;2c"))
+}
+
+test "encode_sixel and encode_blocks produce expected escape output" {
+    let solid: Vec<u8> = []
+    for _ in 0..24 {
+        solid.push(255)
+        solid.push(0)
+        solid.push(0)
+    }
+    let sixel = encode_sixel(solid, 4, 6)
+    assert sixel == "\x1bP0;1;0q\"1;1;4;6#0;2;100;0;0#0!4~\x1b\\"
+    let two_px: Vec<u8> = [255, 0, 0, 0, 255, 0]
+    assert encode_blocks(two_px, 1, 1) == "\x1b[38;2;255;0;0;48;2;0;255;0m▀"
+}
+
+test "sixel_side fits square cover into 16x8 cell box as multiple of 6" {
+    assert sixel_side(terminal.Winsize { ws_row: 30, ws_col: 120, ws_xpixel: 960, ws_ypixel: 480 }) == 126
+    assert sixel_side(terminal.Winsize { ws_row: 30, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 }) == 120
+    assert sixel_side(terminal.Winsize { ws_row: 30, ws_col: 120, ws_xpixel: 3600, ws_ypixel: 1800 }) == 288
 }

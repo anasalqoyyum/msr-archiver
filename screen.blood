@@ -57,7 +57,7 @@ priv fn detail_lines(album: Release, status: str) -> Vec<str> {
     lines
 }
 
-priv fn frame(p: Picker, library: Library, cols: u64, rows: u64, output: str) -> str {
+priv fn frame(p: Picker, library: Library, cols: u64, rows: u64, output: str, reserve_artwork: bool) -> str {
     let out = "$PAPER\x1b[2J\x1b[H"
     if cols < 30 || rows < 10 { return "${out}Resize to 30 x 10" }
     let width = cols - 4
@@ -81,7 +81,7 @@ priv fn frame(p: Picker, library: Library, cols: u64, rows: u64, output: str) ->
         let hidden = chosen - visible
         let query = if p.searching || !p.query.is_empty() { "/ ${p.query}_" } else { "1–4 filters" }
         put(mut out, 4, 3, width, RED, "$label  ${p.visible.len()}    $chosen selected    $hidden hidden    $query")
-        let split = cols >= 84
+        let split = cols >= ARTWORK_MIN_COLS
         let left = if split { width * 55 / 100 } else { width }
         if p.visible.is_empty() {
             let empty = "No matches.  1 All  Esc clear"
@@ -101,8 +101,9 @@ priv fn frame(p: Picker, library: Library, cols: u64, rows: u64, output: str) ->
             let idx = p.visible[p.cursor]
             if split {
                 let lines = detail_lines(library.data[idx], p.status[idx])
+                let show_art = reserve_artwork && rows >= ARTWORK_MIN_ROWS
                 for j in 0..std.num.min(lines.len(), height) {
-                    let space = if rows >= 24 && j + 6 >= rows - 9 { width - left - 20 } else { width - left - 2 }
+                    let space = if show_art && j < ARTWORK_ROWS { width - left - ARTWORK_COLS - 4 } else { width - left - 2 }
                     put(mut out, j + 6, left + 5, space, if j == 0 || j == 4 { RED } else { PAPER }, lines[j])
                 }
             }
@@ -147,4 +148,23 @@ test "fit respects wide and combining characters" {
     assert fit("e\u{301}界", 2) == "e\u{301}…"
     assert fit("東京", 4) == "東京"
     assert fit("한글", 1) == "…"
+}
+
+test "frame reserves top right width for artwork on first eight detail rows only" {
+    let long_title = "0123456789012345678901234567890"
+    let songs: Vec<Track> = [
+        Track { cid: "1", name: "t1", artistes: ["a"], audio: "1.wav" },
+        Track { cid: "2", name: "t2", artistes: ["a"], audio: "2.wav" },
+        Track { cid: "3", name: "t3", artistes: ["a"], audio: "3.wav" },
+        Track { cid: "4", name: long_title.clone(), artistes: ["a"], audio: "4.wav" },
+    ]
+    let lib = Library { data: [Release {
+        cid: "001", name: long_title.clone(), artistes: ["a"], cover: "c.png", songs: move songs,
+    }] }
+    let p = Picker { selected: [false], status: ["New"], visible: [0] }
+    let with_art = frame(p, lib, 105, 25, ".", true)
+    assert with_art.contains("\x1b[6;60H$RED${fit(long_title, 26)}")
+    assert with_art.contains("\x1b[14;60H${PAPER}4   $long_title")
+    let without_art = frame(p, lib, 105, 25, ".", false)
+    assert without_art.contains("\x1b[6;60H$RED$long_title")
 }
