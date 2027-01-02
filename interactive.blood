@@ -110,7 +110,7 @@ priv fn browse(mut host: terminal.Host, library: Library, opt: Options, mut p: P
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
     fails { std.sys.IoError } {
     let input: Vec<u8> = Vec.filled(8192, 0)
-    let decoder = terminal.decoder()
+    let decoder = terminal.Decoder.with_options(terminal.Decoder.Options { max_string_bytes: 4096 })
     let bytes = std.bytes.Bytes.new()
     let cover_mode = initial_cover_mode()
     let previews: Map<str, str> = Map.new()
@@ -123,7 +123,7 @@ priv fn browse(mut host: terminal.Host, library: Library, opt: Options, mut p: P
         .None
     }
     if cover_mode is .Blocks && !in_herdr() {
-        let _ = host.write(std.bytes.of_str("\x1b[c"))
+        let _ = host.write(std.bytes.of_str(cover_probe(mux)))
     }
     loop {
         let size = host.size()
@@ -168,6 +168,19 @@ priv fn browse(mut host: terminal.Host, library: Library, opt: Options, mut p: P
         loop {
             let ev = terminal.next_event(bytes.view_of(), mut decoder, n == 0)
             if ev is .None { break }
+            if ev is .Unknown { span } && !decoder.last_overflow
+                && decoder.last_raw_protocol is .Some(.Apc)
+                && (cover_mode is .Blocks || cover_mode is .Sixel) {
+                let off = span.off.to_u64()
+                let end = off + span.len.to_u64()
+                if end <= bytes.len() && kitty_probe_ok(bytes.view_of()[off..end]) {
+                    cover_mode = .Kitty
+                    previews.clear()
+                    current = ""
+                    image = ""
+                }
+                continue
+            }
             if ev is .DeviceAttrs && cover_mode is .Blocks {
                 let span = decoder.last_span
                 let off = span.off.to_u64()
@@ -205,7 +218,7 @@ priv fn browse(mut host: terminal.Host, library: Library, opt: Options, mut p: P
                     }
                     let review = action is .Plan
                     bytes.clear()
-                    decoder = terminal.decoder()
+                    decoder = terminal.Decoder.with_options(terminal.Decoder.Options { max_string_bytes: 4096 })
                     if !work(mut host, mut p, library, opt, review)? { return 130 }
                     if !review {
                         p.summary = p.notice.clone()

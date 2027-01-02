@@ -5,6 +5,7 @@ priv const ARTWORK_ROWS: u64 = 8
 priv const ARTWORK_COLS: u64 = 16
 priv const ARTWORK_MIN_COLS: u64 = 84
 priv const ARTWORK_MIN_ROWS: u64 = 16
+priv const KITTY_PROBE_ID: u32 = 31337
 
 @derive(Copy, Eq)
 priv enum CoverMode { None, Kitty, Sixel, Blocks }
@@ -25,13 +26,30 @@ priv fn initial_cover_mode() -> CoverMode needs { std.sys.Env } {
         return .None
     }
     let program = std.sys.Env.var("TERM_PROGRAM").unwrap_or("")
-    if term.contains("kitty") || term.contains("ghostty")
-        || program == "ghostty" || program == "WezTerm"
+    if term.contains("kitty") || term.contains("ghostty") || term.contains("rex")
+        || program.eq_ignore_ascii_case("ghostty")
+        || program.eq_ignore_ascii_case("wezterm")
+        || program.eq_ignore_ascii_case("rex")
         || (in_herdr() && !in_windows_terminal())
-        || std.sys.Env.var("KITTY_WINDOW_ID") is .Some {
+        || std.sys.Env.var("KITTY_WINDOW_ID") is .Some
+        || !std.sys.Env.var("REX_BLOCK").unwrap_or("").is_empty() {
         return .Kitty
     }
     .Blocks
+}
+
+priv fn cover_probe(mux: terminal.Mux) -> str {
+    let out = std.bytes.Bytes.new()
+    terminal.write_passthrough(mut out, "\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", mux)
+    out.push_str("\x1b[c")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn kitty_probe_ok(raw: [u8]) -> bool {
+    match terminal.parse_kitty_apc_reply(raw) {
+        .Some(reply) => reply.image_id == KITTY_PROBE_ID && reply.status == .Ok,
+        .None => false,
+    }
 }
 
 priv fn da1_has_sixel(raw: [u8]) -> bool {
@@ -344,4 +362,14 @@ test "sixel_side fits square cover into 16x8 cell box as multiple of 6" {
     assert sixel_side(terminal.Winsize { ws_row: 30, ws_col: 120, ws_xpixel: 960, ws_ypixel: 480 }) == 126
     assert sixel_side(terminal.Winsize { ws_row: 30, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 }) == 120
     assert sixel_side(terminal.Winsize { ws_row: 30, ws_col: 120, ws_xpixel: 3600, ws_ypixel: 1800 }) == 288
+}
+
+test "cover_probe and kitty_probe_ok detect kitty graphics replies" {
+    assert cover_probe(.None) == "\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c"
+    assert cover_probe(.Tmux).starts_with("\x1bPtmux;")
+    assert cover_probe(.Tmux).ends_with("\x1b[c")
+    assert kitty_probe_ok(std.bytes.of_str("\x1b_Gi=31337;OK\x1b\\"))
+    assert !kitty_probe_ok(std.bytes.of_str("\x1b_Gi=99999;OK\x1b\\"))
+    assert !kitty_probe_ok(std.bytes.of_str("\x1b_Gi=31337;ENOTSUP\x1b\\"))
+    assert !kitty_probe_ok(std.bytes.of_str("\x1b[?62;22c"))
 }
