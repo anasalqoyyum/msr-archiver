@@ -1,6 +1,6 @@
 Package {
     name: "msr"
-    version: "1.1.0"
+    version: "1.1.1"
     entry: "msr.main"
     toolchain: "0.0.30"
     ffi: Ffi {}
