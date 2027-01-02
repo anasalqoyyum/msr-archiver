@@ -122,7 +122,7 @@ priv fn browse(mut host: terminal.Host, library: Library, opt: Options, mut p: P
     } else {
         .None
     }
-    if cover_mode is .Blocks {
+    if cover_mode is .Blocks && !in_herdr() {
         let _ = host.write(std.bytes.of_str("\x1b[c"))
     }
     loop {

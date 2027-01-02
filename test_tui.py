@@ -90,7 +90,7 @@ class PickerTest(unittest.TestCase):
 
     def test_herdr_graphics(self):
         self.start(
-            drop_env=("KITTY_WINDOW_ID",),
+            drop_env=("KITTY_WINDOW_ID", "WT_SESSION", "WT_PROFILE_ID", "NO_COLOR"),
             TERM="xterm-256color",
             TERM_PROGRAM="herdr",
             HERDR_ENV="1",
@@ -98,6 +98,22 @@ class PickerTest(unittest.TestCase):
         )
         out = self.expect("\x1b[6;87H\x1b_Ga=T,f=100")
         self.assertNotIn(b"\x1bPtmux;", out)
+        clip = self.expect("\x1b]52;c;", "y")
+        self.assertNotIn(b"\x1bPtmux;", clip)
+
+    def test_herdr_windows_terminal_halfblock(self):
+        self.start(
+            drop_env=("KITTY_WINDOW_ID", "WT_SESSION", "TMUX", "NO_COLOR"),
+            TERM="xterm-256color",
+            TERM_PROGRAM="herdr",
+            HERDR_ENV="1",
+            WT_PROFILE_ID="test-wt-profile",
+        )
+        out = self.expect("\x1b[6;87H\x1b[38;2;")
+        self.assertIn("▀".encode(), out)
+        self.assertNotIn(b"\x1b_G", out)
+        self.assertNotIn(b"\x1bP0;1;0q", out)
+        self.assertNotIn(b"\x1b[c", out)
         clip = self.expect("\x1b]52;c;", "y")
         self.assertNotIn(b"\x1bPtmux;", clip)
 
@@ -112,7 +128,7 @@ class PickerTest(unittest.TestCase):
 
     def test_halfblock_fallback(self):
         self.start(
-            drop_env=("KITTY_WINDOW_ID", "TERM_PROGRAM", "HERDR_ENV", "TMUX", "NO_COLOR"),
+            drop_env=("KITTY_WINDOW_ID", "TERM_PROGRAM", "HERDR_ENV", "TMUX", "NO_COLOR", "WT_SESSION", "WT_PROFILE_ID"),
             TERM="xterm-256color",
         )
         out = self.expect("\x1b[6;87H\x1b[38;2;", "\x1b[?61;6;7;22c")
